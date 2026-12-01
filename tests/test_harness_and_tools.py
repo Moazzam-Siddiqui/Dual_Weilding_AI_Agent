@@ -32,6 +32,21 @@ class HarnessTests(unittest.TestCase):
             self.assertTrue(report.passed)
             self.assertFalse(list(root.rglob("__pycache__")))
 
+    def test_quick_scan_skips_test_suites_and_prunes_generated_folders(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "app.py").write_text("answer = 42\n", encoding="utf-8")
+            (root / "tests").mkdir()
+            (root / "tests" / "test_slow.py").write_text("import time\n", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / ".git" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+            report = run_harness(root, full=False)
+            self.assertTrue(report.passed)
+            tests = next(check for check in report.checks if check.name == "Python tests")
+            self.assertEqual(tests.status, "skipped")
+            syntax = next(check for check in report.checks if check.name == "Python syntax")
+            self.assertEqual(syntax.summary, "Parsed 2 Python files successfully.")
+
 
 class RepositoryToolTests(unittest.TestCase):
     def test_write_and_read_stay_inside_workspace(self):

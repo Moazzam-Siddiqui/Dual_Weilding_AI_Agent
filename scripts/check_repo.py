@@ -13,9 +13,10 @@ from duel_agent.harness import run_harness  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the Dual Weilding production-code harness.")
     parser.add_argument("workspace", nargs="?", default=".", help="Repository folder to check")
+    parser.add_argument("--quick", action="store_true", help="Check syntax and project files without running the full test suite")
     args = parser.parse_args()
     try:
-        report = run_harness(args.workspace)
+        report = run_harness(args.workspace, full=not args.quick)
     except (OSError, ValueError) as exc:
         print(f"Harness error: {exc}", file=sys.stderr)
         return 2

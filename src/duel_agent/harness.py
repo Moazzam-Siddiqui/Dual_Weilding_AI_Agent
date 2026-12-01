@@ -9,11 +9,13 @@ import subprocess
 import sys
 import time
 import tokenize
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
-SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", "dist", "build", "coverage", "vendor", "target", ".turbo"}
 COMMAND_TIMEOUT_SECONDS = 90
 
 
@@ -47,26 +49,26 @@ class HarnessReport:
         result = "PASS" if self.passed else "FAIL"
         rows = [f"Harness result: **{result}**", f"Repository: `{self.root}`", "", "| Check | Result | Summary |", "|---|---|---|"]
         for check in self.checks:
-            rows.append(f"| {check.name} | {check.status.upper()} | {check.summary.replace('|', '/')} |")
+            rows.append(f"| {check.name} | {check.status.upper()} | {check.summary.replace('|', '/')} ({check.duration_seconds:.1f}s) |")
         for check in self.checks:
             if check.details:
                 rows.extend(["", f"#### {check.name}", "```text", check.details[-12000:], "```"])
         return "\n".join(rows)
 
 
-def _run(name: str, command: list[str], root: Path, report: HarnessReport) -> None:
+def _run(name: str, command: list[str], root: Path) -> Check:
     started = time.monotonic()
     try:
         result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS,
                                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         output = (result.stdout + "\n" + result.stderr).strip()
-        report.checks.append(Check(name, "passed" if result.returncode == 0 else "failed",
-                                   f"Exited with code {result.returncode}.", output[-12000:], time.monotonic() - started))
+        return Check(name, "passed" if result.returncode == 0 else "failed",
+                     f"Exited with code {result.returncode}.", output[-12000:], time.monotonic() - started)
     except subprocess.TimeoutExpired as exc:
         output = "\n".join(part.decode(errors="replace") if isinstance(part, bytes) else part or "" for part in (exc.stdout, exc.stderr))
-        report.checks.append(Check(name, "failed", f"Timed out after {COMMAND_TIMEOUT_SECONDS} seconds.", output[-12000:], time.monotonic() - started))
+        return Check(name, "failed", f"Timed out after {COMMAND_TIMEOUT_SECONDS} seconds.", output[-12000:], time.monotonic() - started)
     except OSError as exc:
-        report.checks.append(Check(name, "failed", f"Could not start command: {exc}"))
+        return Check(name, "failed", f"Could not start command: {exc}", duration_seconds=time.monotonic() - started)
 
 
 def _has_files(root: Path, patterns: tuple[str, ...]) -> bool:
@@ -87,36 +89,66 @@ def _check_python_syntax(files: list[Path], report: HarnessReport) -> None:
                                "\n".join(errors), time.monotonic() - started))
 
 
-def run_harness(workspace: str | Path) -> HarnessReport:
-    """Run checks that are discoverable from the project; never install dependencies."""
+def _python_files(root: Path) -> list[Path]:
+    files = []
+    for current, directories, names in os.walk(root):
+        directories[:] = [name for name in directories if name.lower() not in SKIP_DIRS]
+        files.extend(Path(current) / name for name in names if name.endswith(".py"))
+    return files
+
+
+def _is_python_test(path: Path, root: Path) -> bool:
+    relative = path.relative_to(root)
+    return path.name.startswith("test_") and (len(relative.parts) == 1 or relative.parts[0] == "tests")
+
+
+def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
+    """Run discovered syntax checks and optionally the project's full test suites."""
     root = Path(workspace).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Workspace is not a directory: {root}")
     report = HarnessReport(str(root))
 
-    py_files = [p for p in root.rglob("*.py") if not any(part in SKIP_DIRS for part in p.parts)]
+    py_files = _python_files(root)
+    test_jobs = []
     if py_files:
         _check_python_syntax(py_files, report)
-        if _has_files(root, ("tests/test_*.py", "test_*.py", "tests/**/test_*.py")):
-            pytest = shutil.which("pytest")
-            if pytest:
-                _run("Python tests", [pytest, "-q"], root, report)
+        if any(_is_python_test(path, root) for path in py_files):
+            if not full:
+                report.checks.append(Check("Python tests", "skipped", "Skipped in quick scan; choose Full suite to run all tests."))
             else:
-                _run("Python tests", [sys.executable, "-m", "unittest", "discover", "-q"], root, report)
+                pytest = shutil.which("pytest")
+                python_test = ("Python tests", [pytest, "-q"]) if pytest else ("Python tests", [sys.executable, "-m", "unittest", "discover", "-q"])
+                test_jobs = [python_test]
+        else:
+            test_jobs = []
+    else:
+        test_jobs = []
 
     package_file = root / "package.json"
+    node_job = None
     if package_file.is_file():
         try:
             package = json.loads(package_file.read_text(encoding="utf-8"))
             scripts = package.get("scripts", {})
             if shutil.which("npm") and "test" in scripts:
-                _run("Node tests", ["npm", "test"], root, report)
+                node_job = ("Node tests", ["npm", "test"])
             elif shutil.which("node") and _has_files(root, ("test/**/*.test.js", "tests/**/*.test.js", "*.test.js")):
-                _run("Node tests", ["node", "--test"], root, report)
+                node_job = ("Node tests", ["node", "--test"])
             elif "test" in scripts:
                 report.checks.append(Check("Node tests", "skipped", "npm is not installed."))
         except (OSError, json.JSONDecodeError) as exc:
             report.checks.append(Check("package.json", "failed", f"Could not parse package.json: {exc}"))
+
+    if package_file.is_file() and node_job:
+        if full:
+            test_jobs.append(node_job)
+        else:
+            report.checks.append(Check("Node tests", "skipped", "Skipped in quick scan; choose Full suite to run all tests."))
+
+    if test_jobs:
+        with ThreadPoolExecutor(max_workers=len(test_jobs)) as executor:
+            report.checks.extend(executor.map(lambda job: _run(job[0], job[1], root), test_jobs))
 
     if not py_files and not package_file.exists():
         report.checks.append(Check("Project detection", "warning", "No Python or Node project manifest/source files were found."))

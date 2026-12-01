@@ -36,9 +36,9 @@ The same environment variable can be configured as a deployment secret. The app 
 
 ## Harness behavior and limits
 
-The harness parses Python source without writing bytecode and, when discovered and installed, runs `pytest`. It runs an npm test script when `package.json` declares one, or Node's built-in test runner when test files are present. Each subprocess has a 90-second timeout. It does not install tools or dependencies. Projects needing database services, secrets, browsers, or special setup may need their normal CI checks configured separately.
+The harness prunes generated folders such as `.git`, `node_modules`, and build outputs while scanning. Its quick mode parses Python source without writing bytecode and skips test suites. Full mode also runs `pytest`, an npm test script, or Node's built-in test runner when discovered. Independent Python and Node suites run concurrently; each subprocess has a 90-second timeout. It does not install tools or dependencies. Projects needing database services, secrets, browsers, or special setup may need their normal CI checks configured separately.
 
-Run the same checks locally from the terminal with `python scripts/check_repo.py .`. A GitHub Actions workflow runs this harness on pushes and pull requests; it does not need the Groq key.
+Run a fast scan locally with `python scripts/check_repo.py . --quick`; use `python scripts/check_repo.py .` for the full suite. A GitHub Actions workflow runs full checks on pushes and pull requests; it does not need the Groq key.
 
 ## GitHub repositories
 

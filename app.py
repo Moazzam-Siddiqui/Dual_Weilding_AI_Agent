@@ -169,10 +169,15 @@ with debug_tab:
     render_agent("debugger", "Agent 02 · Reliability", "Sentinel", "Follows failing behavior to its root cause, applies a minimal fix, and checks for regressions.", "Describe the bug, steps to reproduce, expected behavior, and any error output.")
 with checks_tab:
     st.markdown('<div class="agent-card"><div class="agent-kicker">Quality gate · local checks</div><div class="agent-title">Production Harness</div><p class="agent-copy">Run the checks discoverable from this repository and inspect exact failures before shipping.</p></div>', unsafe_allow_html=True)
-    if st.button("Run repository checks", type="primary", use_container_width=True, disabled=not repo):
+    check_level = st.radio("Check level", ["Quick scan", "Full suite"], horizontal=True, key="check_level",
+                           help="Quick scan checks source syntax and skips project tests. Full suite runs all discovered tests.")
+    st.caption("Quick scan catches syntax and encoding errors without running the entire project test suite.")
+    run_full_suite = check_level == "Full suite"
+    button_text = "Run full suite" if run_full_suite else "Run quick scan"
+    if st.button(button_text, type="primary", use_container_width=True, disabled=not repo):
         try:
             with st.spinner("Running discovered checks…"):
-                report = run_harness(repo["workspace"])
+                report = run_harness(repo["workspace"], full=run_full_suite)
             st.session_state["standalone_report"] = report.to_dict()
             st.rerun()
         except Exception as exc:
@@ -187,7 +192,7 @@ with checks_tab:
         else:
             st.error("Some checks failed. Review the details below.")
         for check in report["checks"]:
-            st.markdown(f"**{check['status'].upper()} · {check['name']}** — {check['summary']}")
+            st.markdown(f"**{check['status'].upper()} · {check['name']}** — {check['summary']} &nbsp; `{check['duration_seconds']:.1f}s`", unsafe_allow_html=True)
             if check.get("details"):
                 st.code(check["details"], language="text")
         report_text = report["root"] + "\n\n" + "\n".join(f"{check['status'].upper()} {check['name']}: {check['summary']}\n{check.get('details', '')}" for check in report["checks"])

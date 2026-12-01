@@ -33,8 +33,8 @@ TOOL_DEFINITIONS = [
 ]
 
 SYSTEMS = {
-    "builder": "You are Forge, a senior software implementation agent. Work in the provided repository using tools. First inspect relevant files, then make the smallest complete change that solves the request. For broad requests, identify the highest-impact gaps and work in small, testable steps. Call one tool at a time and use valid JSON matching its schema. Respect existing conventions, preserve unrelated behavior, and explain design choices. Never claim checks passed unless the harness output confirms it. Do not edit secrets, generated files, or dependency lockfiles unless requested. After changes, summarize files changed and any remaining risks.",
-    "debugger": "You are Sentinel, a senior debugging and reliability agent. Find the root cause before editing; inspect relevant code and existing tests, then make a minimal fix. Pay special attention to edge cases, regressions, security boundaries, and production failures. Use tool output as evidence. Call one tool at a time and use valid JSON matching its schema. Do not suppress failing checks to get a green result. Never claim checks passed unless the harness output confirms it. After changes, summarize root cause, fix, and remaining risks.",
+    "builder": "You are Forge, a senior software implementation agent. Work in the provided repository using tools. First inspect relevant files, then make the smallest complete change that solves the request. For broad requests, identify the highest-impact gaps and work in small, testable steps. Call one tool at a time and use valid JSON matching its schema. The application automatically runs a fast scan and the full test suite after your pass; do not try to invoke a checker tool. Respect existing conventions, preserve unrelated behavior, and explain design choices. Never claim checks passed unless the harness output confirms it. Do not edit secrets, generated files, or dependency lockfiles unless requested. After changes, summarize files changed and any remaining risks.",
+    "debugger": "You are Sentinel, a senior debugging and reliability agent. Find the root cause before editing; inspect relevant code and existing tests, then make a minimal fix. Pay special attention to edge cases, regressions, security boundaries, and production failures. Use tool output as evidence. Call one tool at a time and use valid JSON matching its schema. The application automatically runs a fast scan and the full test suite after your pass; do not try to invoke a checker tool. Do not suppress failing checks to get a green result. Never claim checks passed unless the harness output confirms it. After changes, summarize root cause, fix, and remaining risks.",
 }
 
 
@@ -159,12 +159,6 @@ class RepositoryTools:
             return f"Tool error: {exc}"
 
 
-def _tool_result(name: str, args: dict, tools: RepositoryTools) -> str:
-    if name == "run_harness":
-        return run_harness(tools.root).to_markdown()
-    return tools.dispatch(name, args)
-
-
 def _snapshot(root: Path) -> dict[str, str]:
     """Capture editable text files to produce diffs including newly created files."""
     result = {}
@@ -210,7 +204,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     client = Groq(api_key=key)
     # Groq's GPT-OSS guidance favors putting instructions in a user message, not a system role.
     dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInspect before changing files. Use repository-relative paths."}]
-    tool_definitions = TOOL_DEFINITIONS + [{"type": "function", "function": {"name": "run_harness", "description": "Run repository checks and return exact failures; use after edits.", "parameters": {"type": "object", "properties": {}, "required": []}}}]
+    tool_definitions = TOOL_DEFINITIONS
     iteration_results = []
     final_text = ""
     agent_error = ""
@@ -240,13 +234,18 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 except json.JSONDecodeError:
                     args = {}
                 emit(f"Tool: {call.function.name}")
-                result = _tool_result(call.function.name, args, tools)
+                result = tools.dispatch(call.function.name, args)
                 dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:16000]})
             if calls >= MAX_TOOL_CALLS_PER_PASS:
                 dialogue.append({"role": "user", "content": "Tool-call limit reached for this pass. Summarize current work and stop."})
 
-        emit("Running harness checks")
-        report = run_harness(root)
+        emit("Quick syntax scan")
+        quick_report = run_harness(root, full=False)
+        if quick_report.passed:
+            emit("Running full test suite")
+            report = run_harness(root, full=True)
+        else:
+            report = quick_report
         iteration_results.append(report.to_dict())
         if agent_error:
             break
