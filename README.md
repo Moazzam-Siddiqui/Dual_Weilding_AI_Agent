@@ -1,6 +1,6 @@
 # Dual Weilding AI Agents
 
-A practical coding workbench with two Groq-powered agents and a lightweight production-code harness.
+A practical coding workbench with two Groq-powered agents and a lightweight production-code harness. Paste a public GitHub repository URL in the app to clone it into an isolated local workspace.
 
 - **Forge (Build Agent):** implements a feature or routine coding request in the selected repository.
 - **Sentinel (Bug Hunter):** investigates a failure, fixes the likely root cause, and checks for regressions.
@@ -25,7 +25,7 @@ Put your Groq key in `.env` as `GROQ_API_KEYY=...` (or use the conventional `GRO
 streamlit run app.py
 ```
 
-The same environment variable can be configured as a GitHub Actions or deployment secret. The app reads it from the process environment; never put a key in source control.
+The same environment variable can be configured as a deployment secret. The app reads it from the process environment; never put a key in source control.
 
 ## Live demo walkthrough
 
@@ -36,9 +36,13 @@ The same environment variable can be configured as a GitHub Actions or deploymen
 
 ## Harness behavior and limits
 
-The harness runs Python bytecode compilation and, when discovered and installed, `pytest`. It runs an npm test script when `package.json` declares one, or Node's built-in test runner when test files are present. Each subprocess has a 90-second timeout. It does not install tools or dependencies. Projects needing database services, secrets, browsers, or special setup may need their normal CI checks configured separately.
+The harness parses Python source without writing bytecode and, when discovered and installed, runs `pytest`. It runs an npm test script when `package.json` declares one, or Node's built-in test runner when test files are present. Each subprocess has a 90-second timeout. It does not install tools or dependencies. Projects needing database services, secrets, browsers, or special setup may need their normal CI checks configured separately.
 
 Run the same checks locally from the terminal with `python scripts/check_repo.py .`. A GitHub Actions workflow runs this harness on pushes and pull requests; it does not need the Groq key.
+
+## GitHub repositories
+
+Paste a public repository link into the app, for example `https://github.com/owner/repository`. A link to a branch under `/tree/branch` selects that branch. The app clones the repo under the operating system's temporary directory and runs the harness or agents against that checkout. Private repositories and branch names containing slashes are not supported yet. Agent edits stay in the local clone; the app shows a diff and offers a patch download, but does not push changes or open a pull request.
 
 The agent loop is bounded (maximum four passes, ten tool calls per pass). Tool calls are local to the selected workspace; the agent cannot execute arbitrary shell commands. Harness commands are discovered from project manifests and should be reviewed before running on untrusted repositories.
 

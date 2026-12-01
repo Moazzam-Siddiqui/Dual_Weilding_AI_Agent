@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import duel_agent.agent as agent_module
 from duel_agent.agent import RepositoryTools
 from duel_agent.harness import run_harness
+from duel_agent.github import GitHubRepoError, parse_github_url
 
 
 class HarnessTests(unittest.TestCase):
@@ -29,6 +30,7 @@ class HarnessTests(unittest.TestCase):
             (root / "app.py").write_text("answer = 42\n", encoding="utf-8")
             report = run_harness(root)
             self.assertTrue(report.passed)
+            self.assertFalse(list(root.rglob("__pycache__")))
 
 
 class RepositoryToolTests(unittest.TestCase):
@@ -76,6 +78,19 @@ class AgentLoopTests(unittest.TestCase):
             self.assertTrue(result["passed"])
             self.assertEqual((Path(temp) / "app.py").read_text(encoding="utf-8"), "answer = 42\n")
             self.assertIn("app.py", result["changes"][0]["path"])
+
+
+class GitHubUrlTests(unittest.TestCase):
+    def test_parses_repository_and_branch_links(self):
+        repo = parse_github_url("https://github.com/Moazzam-Siddiqui/Dual_Weilding_AI_Agent/tree/main/src")
+        self.assertEqual(repo["owner"], "Moazzam-Siddiqui")
+        self.assertEqual(repo["repo"], "Dual_Weilding_AI_Agent")
+        self.assertEqual(repo["branch"], "main")
+        self.assertEqual(repo["clone_url"], "https://github.com/Moazzam-Siddiqui/Dual_Weilding_AI_Agent.git")
+
+    def test_rejects_non_github_hosts(self):
+        with self.assertRaises(GitHubRepoError):
+            parse_github_url("https://example.com/owner/repo")
 
 
 if __name__ == "__main__":

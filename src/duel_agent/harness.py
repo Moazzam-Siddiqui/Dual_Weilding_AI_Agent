@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tokenize
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -56,7 +57,8 @@ class HarnessReport:
 def _run(name: str, command: list[str], root: Path, report: HarnessReport) -> None:
     started = time.monotonic()
     try:
-        result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS)
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS,
+                                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         output = (result.stdout + "\n" + result.stderr).strip()
         report.checks.append(Check(name, "passed" if result.returncode == 0 else "failed",
                                    f"Exited with code {result.returncode}.", output[-12000:], time.monotonic() - started))
@@ -71,6 +73,20 @@ def _has_files(root: Path, patterns: tuple[str, ...]) -> bool:
     return any(any(root.glob(pattern)) for pattern in patterns)
 
 
+def _check_python_syntax(files: list[Path], report: HarnessReport) -> None:
+    started = time.monotonic()
+    errors = []
+    for path in files:
+        try:
+            with tokenize.open(path) as source_file:
+                compile(source_file.read(), str(path), "exec")
+        except (OSError, SyntaxError, UnicodeError) as exc:
+            errors.append(f"{path}: {exc}")
+    report.checks.append(Check("Python syntax", "failed" if errors else "passed",
+                               f"{len(errors)} syntax/encoding error(s) across {len(files)} Python files." if errors else f"Parsed {len(files)} Python files successfully.",
+                               "\n".join(errors), time.monotonic() - started))
+
+
 def run_harness(workspace: str | Path) -> HarnessReport:
     """Run checks that are discoverable from the project; never install dependencies."""
     root = Path(workspace).expanduser().resolve()
@@ -80,7 +96,7 @@ def run_harness(workspace: str | Path) -> HarnessReport:
 
     py_files = [p for p in root.rglob("*.py") if not any(part in SKIP_DIRS for part in p.parts)]
     if py_files:
-        _run("Python syntax", [sys.executable, "-m", "compileall", "-q", "-f", *[str(p) for p in py_files]], root, report)
+        _check_python_syntax(py_files, report)
         if _has_files(root, ("tests/test_*.py", "test_*.py", "tests/**/test_*.py")):
             pytest = shutil.which("pytest")
             if pytest:

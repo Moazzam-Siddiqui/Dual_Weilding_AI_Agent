@@ -11,101 +11,184 @@ sys.path.insert(0, str(ROOT / "src"))
 load_dotenv(ROOT / ".env")
 
 from duel_agent.agent import MODEL_DEFAULT, get_api_key, run_agent  # noqa: E402
+from duel_agent.github import GitHubRepoError, connect_github_repo  # noqa: E402
 from duel_agent.harness import run_harness  # noqa: E402
 
-st.set_page_config(page_title="Dual Weilding AI Agents", page_icon="🛠️", layout="wide")
+st.set_page_config(page_title="Dual Weilding | Code Agents", page_icon="DW", layout="wide", initial_sidebar_state="collapsed")
 
 st.markdown("""
 <style>
-  .block-container {max-width: 1180px; padding-top: 2rem;}
-  .hero {padding: 1.6rem 1.8rem; border: 1px solid #263548; border-radius: 18px; background: linear-gradient(120deg,#101d2d,#15283b); margin-bottom: 1.25rem;}
-  .hero h1 {margin: 0; font-size: 2.1rem;}
-  .hero p {color: #b9c9d8; margin: .5rem 0 0;}
-  [data-testid="stMetric"] {background: #111d2a; padding: 1rem; border-radius: 12px; border: 1px solid #263548;}
+  :root { --ink:#f2f5f9; --muted:#91a0b2; --line:#253244; --panel:#101925; --accent:#83e2c1; --blue:#8cb8ff; }
+  .stApp {background: radial-gradient(ellipse at 13% -10%, #182b3c 0, #0b1119 46%, #090e14 100%); color:var(--ink);}
+  .block-container {max-width:1220px; padding:2.3rem 2rem 4rem;}
+  [data-testid="stHeader"] {background:transparent;}
+  .brand {display:flex; align-items:center; gap:11px; color:#c6d4e2; font-size:.76rem; font-weight:700; letter-spacing:.19em; text-transform:uppercase;}
+  .brand-mark {display:grid; place-items:center; width:30px; height:30px; border:1px solid #4d6d78; border-radius:9px; color:var(--accent); font-size:.67rem; letter-spacing:0;}
+  .hero {display:grid; grid-template-columns:1fr auto; align-items:end; gap:24px; padding:1.8rem 0 1.7rem;}
+  .eyebrow {color:var(--accent); font-size:.72rem; font-weight:700; letter-spacing:.16em; text-transform:uppercase; margin:0 0 .7rem;}
+  .hero h1 {font-size:clamp(2.4rem,5vw,4.15rem); line-height:1.02; letter-spacing:-.055em; font-weight:650; margin:0; color:#f4f7fb;}
+  .hero p {color:#9baabc; font-size:1rem; line-height:1.65; max-width:640px; margin:.8rem 0 0;}
+  .hero-tag {border:1px solid #304254; border-radius:999px; padding:.55rem .85rem; color:#bfd0df; font-size:.75rem; white-space:nowrap; margin-bottom:.35rem;}
+  div[data-testid="stVerticalBlockBorderWrapper"] {background:rgba(16,25,37,.82); border-color:#283647; border-radius:16px;}
+  .section-label {color:#9cabbd; font-size:.72rem; letter-spacing:.13em; font-weight:700; text-transform:uppercase; margin:0 0 .85rem;}
+  .repo-name {font-size:1.17rem; font-weight:650; color:#f1f5f9; margin:0;}
+  .repo-meta {font-size:.83rem; color:#8d9caf; margin:.28rem 0 0;}
+  .agent-card {border:1px solid #2a394b; background:linear-gradient(145deg,rgba(20,32,46,.96),rgba(14,22,32,.93)); border-radius:16px; padding:1.2rem 1.25rem 1rem; margin-bottom:1rem; min-height:118px;}
+  .agent-kicker {color:var(--accent); font-size:.7rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase;}
+  .agent-title {color:#f4f6fa; font-size:1.25rem; font-weight:650; margin:.4rem 0 .3rem;}
+  .agent-copy {color:#98a8ba; font-size:.88rem; line-height:1.5; margin:0;}
+  .stButton > button[kind="primary"] {background:#8de3c2; color:#10221f; border:0; font-weight:700; border-radius:9px; min-height:2.8rem;}
+  .stButton > button[kind="primary"]:hover {background:#b1f0d9; color:#10221f; border:0;}
+  .stButton > button {border-radius:9px;}
+  .stTextInput input, .stTextArea textarea {background:#0b121b; border-color:#2d3b4d; border-radius:9px;}
+  [data-testid="stMetric"] {background:#0f1823; border:1px solid #263547; padding:.8rem 1rem; border-radius:12px;}
+  [data-testid="stMetricLabel"] {color:#91a1b4;}
+  [data-testid="stMetricValue"] {color:#e9eff6; font-size:1.4rem;}
+  .stTabs [data-baseweb="tab-list"] {gap:.45rem; border-bottom:1px solid #29384a;}
+  .stTabs [data-baseweb="tab"] {color:#9eacbd; border-radius:8px 8px 0 0; padding:.65rem 1rem;}
+  .stTabs [aria-selected="true"] {color:#dff8ed; border-bottom:2px solid #83e2c1;}
+  .stAlert {border-radius:10px;}
+  footer {visibility:hidden;}
 </style>
-<div class="hero"><h1>Dual Weilding AI Agents</h1><p>One agent builds. One agent hunts bugs. Both verify work with a bounded repair loop.</p></div>
+<div class="brand"><span class="brand-mark">DW</span><span>Dual Weilding · Engineering Studio</span></div>
+<div class="hero"><div><div class="eyebrow">AI-assisted software delivery</div><h1>Build with focus.<br>Ship with confidence.</h1><p>Connect a GitHub repository, hand off a coding task, and get a focused change with checks and a reviewable patch.</p></div><div class="hero-tag">Groq-powered · repo-aware · test-first</div></div>
 """, unsafe_allow_html=True)
 
 key_ready = bool(get_api_key())
-left, right = st.columns([3, 1])
-with left:
-    workspace = st.text_input("Repository folder", value=str(ROOT), help="The agents can read and edit files only inside this folder.")
-with right:
-    st.metric("Groq connection", "Ready" if key_ready else "Key needed")
+
+with st.container(border=True):
+    st.markdown('<p class="section-label">01 &nbsp; Connect a repository</p>', unsafe_allow_html=True)
+    with st.form("connect_repository", clear_on_submit=False):
+        c_url, c_button = st.columns([5, 1.2], vertical_alignment="bottom")
+        with c_url:
+            github_url = st.text_input("GitHub repository URL", key="github_url", placeholder="https://github.com/owner/repository", label_visibility="collapsed")
+        with c_button:
+            connect_clicked = st.form_submit_button("Connect repo", type="primary", use_container_width=True)
+    st.caption("Public GitHub repositories are cloned into a local workspace. Agent edits stay in that checkout; download the patch to apply them upstream.")
+    if connect_clicked:
+        if not github_url.strip():
+            st.error("Paste a GitHub repository link first.")
+        else:
+            try:
+                with st.spinner("Connecting to GitHub and preparing the repository…"):
+                    repo_info = connect_github_repo(github_url)
+                st.session_state["github_repo"] = repo_info
+                for key in ("builder_result", "debugger_result", "standalone_report"):
+                    st.session_state.pop(key, None)
+                message = {"cloned": "Repository cloned.", "updated": "Repository updated.", "kept_local_changes": "Existing local agent changes were preserved.", "kept_existing_checkout": "Could not fast-forward; kept the existing checkout."}.get(repo_info["action"], "Repository ready.")
+                st.success(message)
+            except GitHubRepoError as exc:
+                st.error(str(exc))
+
+repo = st.session_state.get("github_repo")
+if repo:
+    st.markdown(f'<div class="repo-name">{repo["owner"]} / {repo["repo"]}</div><div class="repo-meta">{repo["branch_name"] or "default branch"} &nbsp;·&nbsp; {repo["commit"]} &nbsp;·&nbsp; {"local changes present" if repo["dirty"] else "working tree clean"}</div>', unsafe_allow_html=True)
+    st.link_button("Open on GitHub", repo["url"])
+else:
+    st.info("Connect a repository to enable the agents and harness.")
+
+m1, m2, m3 = st.columns(3)
+with m1:
+    st.metric("Repository", f'{repo["owner"]}/{repo["repo"]}' if repo else "Not connected")
+with m2:
+    st.metric("Groq API", "Connected" if key_ready else "Add key to .env")
+with m3:
+    last_report = st.session_state.get("standalone_report")
+    st.metric("Latest checks", ("PASS" if last_report["passed"] else "ISSUES") if last_report else "Not run")
 if not key_ready:
-    st.info("For local use, copy `.env.example` to `.env` and add `GROQ_API_KEYY`. The standard `GROQ_API_KEY` name also works. Never commit `.env`.")
+    st.warning("Add `GROQ_API_KEYY` to the local `.env` file to run the coding agents. The repository harness works without an API key.")
 
-builder_tab, debugger_tab, harness_tab = st.tabs(["⚒️ Forge · Build Agent", "🛡️ Sentinel · Bug Hunter", "🧪 Production Harness"])
+st.markdown('<p class="section-label" style="margin-top:2rem">02 &nbsp; Choose a workflow</p>', unsafe_allow_html=True)
+build_tab, debug_tab, checks_tab = st.tabs(["Build · Forge", "Debug · Sentinel", "Quality · Harness"])
 
-def agent_panel(mode: str, title: str, hint: str) -> None:
-    st.subheader(title)
-    st.caption(hint)
-    task = st.text_area("What should the agent do?", key=f"{mode}_task", height=110,
-                        placeholder="Example: Add CSV export for the monthly report. Include tests and handle empty results.")
-    c1, c2 = st.columns([2, 1])
-    with c1:
-        model = st.text_input("Groq model", value=MODEL_DEFAULT, key=f"{mode}_model", help="Uses a tool-capable Groq model. You can choose another compatible model here.")
-    with c2:
-        iterations = st.slider("Repair passes", min_value=1, max_value=4, value=3, key=f"{mode}_iterations")
-    if st.button(f"Run {title}", type="primary", key=f"{mode}_run", use_container_width=True, disabled=not key_ready):
+
+def render_report(mode: str) -> None:
+    result = st.session_state.get(f"{mode}_result")
+    if not result:
+        return
+    st.divider()
+    st.markdown("#### Agent summary")
+    st.markdown(result["summary"] or "The agent completed its tool loop.")
+    if result["passed"]:
+        st.success("Harness checks passed.")
+    else:
+        st.error("Harness checks need attention. Review the output before using this change.")
+    changes = result.get("changes", [])
+    if changes:
+        patch_text = "\n\n".join(change["diff"] for change in changes)
+        st.download_button("Download patch", patch_text, file_name="agent-changes.patch", mime="text/x-diff", key=f"{mode}_download")
+        with st.expander(f"Review changes · {len(changes)} files", expanded=True):
+            for change in changes:
+                st.markdown(f"**{change['path']}**")
+                st.code(change["diff"], language="diff")
+    with st.expander("Harness report", expanded=not result["passed"]):
+        for pass_no, report in enumerate(result["iterations"], 1):
+            st.markdown(f"**Repair pass {pass_no}** · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
+            for check in report["checks"]:
+                st.markdown(f"`{check['status'].upper()}` &nbsp; **{check['name']}** — {check['summary']}", unsafe_allow_html=True)
+                if check.get("details"):
+                    st.code(check["details"][-5000:], language="text")
+    with st.expander("Agent activity"):
+        st.code("\n".join(st.session_state.get(f"{mode}_events", [])) or "No tool activity recorded.", language="text")
+
+
+def render_agent(mode: str, kicker: str, title: str, description: str, placeholder: str) -> None:
+    st.markdown(f'<div class="agent-card"><div class="agent-kicker">{kicker}</div><div class="agent-title">{title}</div><p class="agent-copy">{description}</p></div>', unsafe_allow_html=True)
+    task = st.text_area("Task brief", key=f"{mode}_task", height=115, placeholder=placeholder,
+                        disabled=not repo, help="The agent reads and edits files in the connected repository checkout.")
+    with st.expander("Run controls"):
+        col_model, col_passes = st.columns([3, 1])
+        with col_model:
+            model = st.text_input("Groq model", value=MODEL_DEFAULT, key=f"{mode}_model")
+        with col_passes:
+            iterations = st.slider("Repair passes", 1, 4, 3, key=f"{mode}_iterations")
+    disabled = not (repo and key_ready and task.strip())
+    if st.button(f"Run {title}", key=f"{mode}_run", type="primary", use_container_width=True, disabled=disabled):
         try:
             events: list[str] = []
-            with st.spinner("Agent is inspecting the repository, working, and checking its changes…"):
-                result = run_agent(mode, task, workspace, model=model, max_iterations=iterations, on_event=events.append)
+            with st.spinner(f"{title} is inspecting the repository and checking its work…"):
+                result = run_agent(mode, task, repo["workspace"], model=model, max_iterations=iterations, on_event=events.append)
             st.session_state[f"{mode}_result"] = result
             st.session_state[f"{mode}_events"] = events
+            refreshed = connect_github_repo(repo["url"])
+            st.session_state["github_repo"] = refreshed
         except Exception as exc:
             st.error(f"Agent stopped: {exc}")
-    result = st.session_state.get(f"{mode}_result")
-    if result:
-        st.markdown("#### Agent report")
-        st.markdown(result["summary"] or "The agent completed its tool loop.")
-        st.success("Latest harness run passed." if result["passed"] else "Harness checks still need attention.") if result["passed"] else st.warning("Harness checks still need attention.")
-        with st.expander("Harness details", expanded=not result["passed"]):
-            for pass_no, report in enumerate(result["iterations"], 1):
-                st.markdown(f"**Pass {pass_no}** · {'PASS' if report['passed'] else 'FAIL'}")
-                for check in report["checks"]:
-                    icon = {"passed": "✅", "failed": "❌", "skipped": "⏭️", "warning": "⚠️"}.get(check["status"], "•")
-                    st.markdown(f"{icon} **{check['name']}** — {check['summary']}")
-                    if check.get("details"):
-                        st.code(check["details"][-5000:], language="text")
-        with st.expander("Agent activity"):
-            st.code("\n".join(st.session_state.get(f"{mode}_events", [])) or "No tool activity recorded.", language="text")
-        if result.get("changes"):
-            with st.expander(f"Agent file changes ({len(result['changes'])})", expanded=True):
-                for change in result["changes"]:
-                    st.markdown(f"**{change['path']}**")
-                    st.code(change["diff"], language="diff")
-        try:
-            import subprocess
-            diff = subprocess.run(["git", "diff", "--no-ext-diff", "--", "."], cwd=Path(workspace).resolve(), capture_output=True, text=True, timeout=10)
-            if diff.stdout.strip():
-                with st.expander("Working tree diff"):
-                    st.code(diff.stdout[:30000], language="diff")
-        except (OSError, subprocess.SubprocessError):
-            pass
+    if not repo:
+        st.caption("Connect a GitHub repository before starting this agent.")
+    elif not key_ready:
+        st.caption("Add your Groq key to `.env` to start this agent.")
+    render_report(mode)
 
-with builder_tab:
-    agent_panel("builder", "Forge", "Turns a feature or routine coding task into repository changes, then checks the result.")
-with debugger_tab:
-    agent_panel("debugger", "Sentinel", "Inspects failing behavior, looks for the root cause, applies a focused fix, and reruns checks.")
-with harness_tab:
-    st.subheader("Run production checks")
-    st.caption("Detects project types, checks Python syntax, and runs available project tests. It never installs dependencies.")
-    if st.button("Run harness", type="primary", key="standalone_harness"):
+
+with build_tab:
+    render_agent("builder", "Agent 01 · Implementation", "Forge", "Turns a feature brief into a focused code change, then runs the repository checks.", "Example: Add CSV export to the monthly report. Cover empty data and add tests.")
+with debug_tab:
+    render_agent("debugger", "Agent 02 · Reliability", "Sentinel", "Follows failing behavior to its root cause, applies a minimal fix, and checks for regressions.", "Describe the bug, steps to reproduce, expected behavior, and any error output.")
+with checks_tab:
+    st.markdown('<div class="agent-card"><div class="agent-kicker">Quality gate · local checks</div><div class="agent-title">Production Harness</div><p class="agent-copy">Run the checks discoverable from this repository and inspect exact failures before shipping.</p></div>', unsafe_allow_html=True)
+    if st.button("Run repository checks", type="primary", use_container_width=True, disabled=not repo):
         try:
-            report = run_harness(workspace)
+            with st.spinner("Running discovered checks…"):
+                report = run_harness(repo["workspace"])
             st.session_state["standalone_report"] = report.to_dict()
+            st.rerun()
         except Exception as exc:
             st.error(f"Harness stopped: {exc}")
+    if not repo:
+        st.caption("Connect a GitHub repository to run its checks.")
     report = st.session_state.get("standalone_report")
     if report:
-        st.success("All discovered checks passed." if report["passed"] else "Some checks failed; review their output below.") if report["passed"] else st.error("Some checks failed; review their output below.")
+        st.divider()
+        if report["passed"]:
+            st.success("All discovered checks passed.")
+        else:
+            st.error("Some checks failed. Review the details below.")
         for check in report["checks"]:
             st.markdown(f"**{check['status'].upper()} · {check['name']}** — {check['summary']}")
             if check.get("details"):
                 st.code(check["details"], language="text")
-        st.download_button("Download harness report", data=report["root"] + "\n" + "\n".join(f"{c['status'].upper()} {c['name']}: {c['summary']}\n{c.get('details','')}" for c in report["checks"]), file_name="harness-report.txt")
+        report_text = report["root"] + "\n\n" + "\n".join(f"{check['status'].upper()} {check['name']}: {check['summary']}\n{check.get('details', '')}" for check in report["checks"])
+        st.download_button("Download report", report_text, file_name="harness-report.txt", key="download_harness_report")
 
-st.divider()
-st.caption("Agent file changes are made inside the selected repository. Review the working tree diff and harness report before committing or shipping.")
+st.markdown("<div style='height:2rem'></div><p style='color:#748397;font-size:.76rem'>Source is cloned locally. Agent changes are not pushed to GitHub automatically; review and apply the downloadable patch.</p>", unsafe_allow_html=True)
