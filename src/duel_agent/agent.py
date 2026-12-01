@@ -27,11 +27,22 @@ def _is_sensitive(path: Path) -> bool:
     name = path.name.lower()
     return name.startswith(".env") or name in PROTECTED_NAMES or name in {"secrets.json", "credentials.json"} or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
 
+def _strict_tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {"name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
+            "strict": True}}
+
+
 TOOL_DEFINITIONS = [
-    {"type": "function", "function": {"name": "list_files", "description": "List source files in the selected repository, relative paths only.", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum results, at most 250"}}, "required": []}}},
-    {"type": "function", "function": {"name": "read_file", "description": "Read a UTF-8 text file or a line range in the repository. Use line ranges for large files.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer", "description": "1-based start line; defaults to 1"}, "max_lines": {"type": "integer", "description": "Maximum lines to read; at most 120"}}, "required": ["path"]}}},
-    {"type": "function", "function": {"name": "search_code", "description": "Search repository text for a literal string; returns matching paths and lines.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}},
-    {"type": "function", "function": {"name": "write_file", "description": "Create or replace a UTF-8 text file in the repository. Use only for task-related code changes.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, "required": ["path", "content", "reason"]}}},
+    _strict_tool("list_files", "List source files in the selected repository, relative paths only.",
+                 {"limit": {"type": ["integer", "null"], "description": "Maximum results, at most 250; null uses the default."}}, ["limit"]),
+    _strict_tool("read_file", "Read a UTF-8 text file or a line range in the repository. Use line ranges for large files.",
+                 {"path": {"type": "string"}, "start_line": {"type": ["integer", "null"], "description": "1-based start line; null starts at 1."},
+                  "max_lines": {"type": ["integer", "null"], "description": "Maximum lines to read; at most 120; null uses the default."}}, ["path", "start_line", "max_lines"]),
+    _strict_tool("search_code", "Search repository text for a literal string; returns matching paths and lines.",
+                 {"query": {"type": "string"}, "limit": {"type": ["integer", "null"], "description": "Maximum matches; null uses the default."}}, ["query", "limit"]),
+    _strict_tool("write_file", "Create or replace a UTF-8 text file in the repository. Use only for task-related code changes.",
+                 {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, ["path", "content", "reason"]),
 ]
 
 SYSTEMS = {
@@ -147,7 +158,7 @@ class RepositoryTools:
             if self.read_only and name == "write_file":
                 return "Denied: Sentinel is read-only and cannot modify repository files."
             if name == "list_files":
-                limit = max(1, min(int(arguments.get("limit", 150)), 250))
+                limit = max(1, min(int(arguments.get("limit") or 150), 250))
                 files = []
                 for path in self.root.rglob("*"):
                     if path.is_file() and not _is_sensitive(path) and not any(part in IGNORED for part in path.relative_to(self.root).parts):
@@ -165,14 +176,14 @@ class RepositoryTools:
                 if path.stat().st_size > MAX_FILE_BYTES:
                     return f"File is larger than {MAX_FILE_BYTES} bytes; use search_code for targeted context."
                 lines = path.read_text(encoding="utf-8").splitlines()
-                start = max(1, int(arguments.get("start_line", 1)))
-                count = max(1, min(int(arguments.get("max_lines", 120)), 120))
+                start = max(1, int(arguments.get("start_line") or 1))
+                count = max(1, min(int(arguments.get("max_lines") or 120), 120))
                 excerpt = lines[start - 1:start - 1 + count]
                 self.on_event(f"Read {path.relative_to(self.root).as_posix()} lines {start}-{start + len(excerpt) - 1}")
                 return f"File has {len(lines)} lines. Showing lines {start}-{start + len(excerpt) - 1}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(excerpt, start))
             if name == "search_code":
                 needle = str(arguments["query"])
-                limit = max(1, min(int(arguments.get("limit", 80)), 150))
+                limit = max(1, min(int(arguments.get("limit") or 80), 150))
                 hits = []
                 for path in self.root.rglob("*"):
                     if not path.is_file() or _is_sensitive(path) or any(part in IGNORED for part in path.relative_to(self.root).parts) or path.stat().st_size > MAX_FILE_BYTES:
@@ -312,5 +323,10 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         else:
             final_text += "\n\nThe harness still reports failures after the repair limit. Review the report below before merging."
 
-    return {"summary": final_text, "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]), "error": agent_error, "changes": _changes(before, _snapshot(root))}
+    changes = _changes(before, _snapshot(root))
+    if agent_error and changes:
+        paths = ", ".join(change["path"] for change in changes)
+        agent_error = "Groq could not parse a later tool call. Earlier edits were applied; review the diff because the task may be incomplete."
+        final_text = f"Partial work: successful tool calls changed {paths}. A later model step failed, so these edits may not complete the request. Review them before applying."
+    return {"summary": final_text, "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]), "error": agent_error, "changes": changes}
 

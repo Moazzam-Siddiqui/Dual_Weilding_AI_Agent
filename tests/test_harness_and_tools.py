@@ -80,6 +80,13 @@ class RepositoryToolTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_tool_schemas_are_strict_and_reject_extra_arguments(self):
+        for tool in agent_module.TOOL_DEFINITIONS:
+            function = tool["function"]
+            self.assertTrue(function["strict"])
+            self.assertFalse(function["parameters"]["additionalProperties"])
+            self.assertEqual(set(function["parameters"]["required"]), set(function["parameters"]["properties"]))
+
     def test_agent_tool_loop_writes_file_runs_harness_and_returns_diff(self):
         class FakeGroq:
             def __init__(self, api_key):
@@ -145,6 +152,25 @@ class AgentLoopTests(unittest.TestCase):
             self.assertIn("High", result["summary"])
             self.assertEqual(result["changes"], [])
             self.assertTrue(result["passed"])
+
+    def test_partial_write_is_reported_when_a_later_tool_call_fails(self):
+        class FakeGroq:
+            def __init__(self, api_key):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+                self.calls = 0
+
+            def create(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "index.html", "content": "<h1>Demo</h1>\n", "reason": "fixture"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
+                raise RuntimeError("400 output_parse_failed")
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"GROQ_API_KEYY": "test-only-key"}), patch.object(agent_module, "Groq", FakeGroq):
+            result = agent_module.run_agent("builder", "Create a simple demo page", temp, max_iterations=1)
+            self.assertIn("Partial work", result["summary"])
+            self.assertIn("Earlier edits were applied", result["error"])
+            self.assertEqual(result["changes"][0]["path"], "index.html")
 
     def test_agent_retries_tpm_limit_with_shorter_context_and_output(self):
         class FakeClient:
