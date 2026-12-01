@@ -17,6 +17,8 @@ MODEL_DEFAULT = "openai/gpt-oss-120b"
 FALLBACK_MODEL = "openai/gpt-oss-20b"
 MAX_TOOL_CALLS_PER_PASS = 10
 MAX_FILE_BYTES = 160_000
+MAX_TOOL_RESULT_CHARS = 3_500
+MAX_DIALOGUE_CHARS = 6_000
 IGNORED = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
 PROTECTED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}
 
@@ -27,7 +29,7 @@ def _is_sensitive(path: Path) -> bool:
 
 TOOL_DEFINITIONS = [
     {"type": "function", "function": {"name": "list_files", "description": "List source files in the selected repository, relative paths only.", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum results, at most 250"}}, "required": []}}},
-    {"type": "function", "function": {"name": "read_file", "description": "Read a UTF-8 text file in the repository.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read a UTF-8 text file or a line range in the repository. Use line ranges for large files.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer", "description": "1-based start line; defaults to 1"}, "max_lines": {"type": "integer", "description": "Maximum lines to read; at most 120"}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "search_code", "description": "Search repository text for a literal string; returns matching paths and lines.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}},
     {"type": "function", "function": {"name": "write_file", "description": "Create or replace a UTF-8 text file in the repository. Use only for task-related code changes.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, "required": ["path", "content", "reason"]}}},
 ]
@@ -53,27 +55,64 @@ def _is_tool_parse_failure(exc: Exception) -> bool:
     return "output_parse_failed" in details or "failed_generation" in details or "invalid tool call generated" in details
 
 
+def _is_token_limit_error(exc: Exception) -> bool:
+    body = getattr(exc, "body", None)
+    details = (json.dumps(body, default=str) if body is not None else str(exc)).casefold()
+    return "rate_limit_exceeded" in details and ("tokens per minute" in details or "requested" in details)
+
+
+def _dialogue_size(dialogue: list[dict]) -> int:
+    return sum(len(str(message.get("content") or "")) + sum(len(str(call)) for call in message.get("tool_calls", [])) for message in dialogue)
+
+
+def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) -> None:
+    if _dialogue_size(dialogue) <= budget:
+        return
+    first = dialogue[0]
+    observations = [str(message.get("content") or "") for message in dialogue[1:] if message.get("role") == "tool"]
+    kept = []
+    remaining = max(2_000, budget - len(str(first.get("content") or "")) - 500)
+    for observation in reversed(observations):
+        if remaining <= 0:
+            break
+        excerpt = observation[-min(1_800, remaining):]
+        if not excerpt:
+            continue
+        kept.append(excerpt)
+        remaining -= len(excerpt) + 48
+    context = "Earlier tool-call history was compacted to stay within Groq's TPM limit. Re-read files if needed. Recent tool results:\n\n" + "\n\n---\n\n".join(reversed(kept))
+    dialogue[:] = [first, {"role": "user", "content": context}]
+
+
 def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None]):
     attempts = [(model, 0.1), (model, 0.0), (FALLBACK_MODEL, 0.0)]
+    max_output_tokens = 2_000
     for index, (attempt_model, temperature) in enumerate(attempts):
+        _compact_dialogue(dialogue, MAX_DIALOGUE_CHARS if index == 0 else 6_000)
         if index:
-            dialogue.append({"role": "user", "content": "The previous tool-call format was rejected. Retry the same task using one tool at a time, valid JSON arguments that match the schema, and a small focused file change. Do not repeat malformed syntax."})
+            dialogue.append({"role": "user", "content": "The prior request exceeded the model limit or its tool-call format was rejected. Continue the same task with concise, valid JSON tool calls and small file changes."})
             emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
         try:
             params = {"model": attempt_model, "messages": dialogue, "tools": tools,
                       "tool_choice": "auto", "parallel_tool_calls": False,
-                      "temperature": temperature, "max_completion_tokens": 6000}
+                      "temperature": temperature, "max_completion_tokens": max_output_tokens}
             if attempt_model.startswith("openai/gpt-oss-"):
                 params.update(include_reasoning=False, reasoning_effort="low" if temperature == 0.0 else "medium")
             return client.chat.completions.create(**params)
         except Exception as exc:
-            if not _is_tool_parse_failure(exc):
+            parse_failure = _is_tool_parse_failure(exc)
+            token_limit = _is_token_limit_error(exc)
+            if not parse_failure and not token_limit:
                 raise
             if index == len(attempts) - 1:
-                raise ToolCallGenerationError(
-                    "Groq rejected the tool-call format after retries. No malformed call was executed. "
-                    "Try again, split a broad request into smaller tasks, or select another tool-capable model."
-                ) from exc
+                message = ("This repository request is still above the Groq token limit after the app shortened its context. "
+                           "Try a smaller task, or start with one directory or feature at a time.") if token_limit else (
+                           "Groq rejected the tool-call format after retries. No malformed call was executed. "
+                           "Try again, split a broad request into smaller tasks, or select another tool-capable model.")
+                raise ToolCallGenerationError(message) from exc
+            if token_limit:
+                _compact_dialogue(dialogue, 3_800)
+                max_output_tokens = 900
     raise AssertionError("unreachable")
 
 
@@ -119,8 +158,12 @@ class RepositoryTools:
                     return f"File not found: {arguments['path']}"
                 if path.stat().st_size > MAX_FILE_BYTES:
                     return f"File is larger than {MAX_FILE_BYTES} bytes; use search_code for targeted context."
-                self.on_event(f"Read {path.relative_to(self.root).as_posix()}")
-                return path.read_text(encoding="utf-8")
+                lines = path.read_text(encoding="utf-8").splitlines()
+                start = max(1, int(arguments.get("start_line", 1)))
+                count = max(1, min(int(arguments.get("max_lines", 120)), 120))
+                excerpt = lines[start - 1:start - 1 + count]
+                self.on_event(f"Read {path.relative_to(self.root).as_posix()} lines {start}-{start + len(excerpt) - 1}")
+                return f"File has {len(lines)} lines. Showing lines {start}-{start + len(excerpt) - 1}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(excerpt, start))
             if name == "search_code":
                 needle = str(arguments["query"])
                 limit = max(1, min(int(arguments.get("limit", 80)), 150))
@@ -235,7 +278,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                     args = {}
                 emit(f"Tool: {call.function.name}")
                 result = tools.dispatch(call.function.name, args)
-                dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:16000]})
+                dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:MAX_TOOL_RESULT_CHARS]})
             if calls >= MAX_TOOL_CALLS_PER_PASS:
                 dialogue.append({"role": "user", "content": "Tool-call limit reached for this pass. Summarize current work and stop."})
 

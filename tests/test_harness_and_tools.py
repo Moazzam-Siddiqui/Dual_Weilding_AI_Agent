@@ -54,7 +54,7 @@ class RepositoryToolTests(unittest.TestCase):
             tools = RepositoryTools(temp)
             result = tools.dispatch("write_file", {"path": "src/example.py", "content": "answer = 42\n", "reason": "test"})
             self.assertIn("Updated", result)
-            self.assertEqual(tools.dispatch("read_file", {"path": "src/example.py"}), "answer = 42\n")
+            self.assertIn("1: answer = 42", tools.dispatch("read_file", {"path": "src/example.py"}))
             self.assertIn("escapes", tools.dispatch("read_file", {"path": "../outside.py"}))
 
     def test_secret_file_write_is_rejected(self):
@@ -118,6 +118,28 @@ class AgentLoopTests(unittest.TestCase):
             result = agent_module.run_agent("builder", "Review this repository", temp, model="custom-model", max_iterations=1)
             self.assertFalse(result["error"])
             self.assertEqual(result["summary"], "Repository reviewed.")
+
+    def test_agent_retries_tpm_limit_with_shorter_context_and_output(self):
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+            def create(self, **kwargs):
+                self.calls.append(kwargs)
+                if len(self.calls) == 1:
+                    raise RuntimeError("Request too large: tokens per minute (TPM): Limit 8000, Requested 8542; code rate_limit_exceeded")
+                message = SimpleNamespace(content="Continued with a smaller request.", tool_calls=None)
+                return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        client = FakeClient()
+        history = [{"role": "user", "content": "Review this repository."},
+                   {"role": "assistant", "content": None, "tool_calls": [{"function": {"arguments": "x" * 12_000}}]},
+                   {"role": "tool", "content": "Earlier file content " * 1_000}]
+        response = agent_module._create_completion(client, "openai/gpt-oss-120b", history, [], lambda _event: None)
+        self.assertEqual(response.choices[0].message.content, "Continued with a smaller request.")
+        self.assertEqual(client.calls[1]["max_completion_tokens"], 900)
+        self.assertLess(sum(len(message.get("content") or "") for message in client.calls[1]["messages"]), 6_000)
 
 
 class GitHubUrlTests(unittest.TestCase):

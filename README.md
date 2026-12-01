@@ -44,7 +44,7 @@ Run a fast scan locally with `python scripts/check_repo.py . --quick`; use `pyth
 
 Paste a public repository link into the app, for example `https://github.com/owner/repository`. A link to a branch under `/tree/branch` selects that branch. The app clones the repo under the operating system's temporary directory and runs the harness or agents against that checkout. Private repositories and branch names containing slashes are not supported yet. Agent edits stay in the local clone; the app shows a diff and offers a patch download, but does not push changes or open a pull request.
 
-The agent loop is bounded (maximum four passes, ten tool calls per pass). Tool calls are local to the selected workspace; the agent cannot execute arbitrary shell commands. Harness commands are discovered from project manifests and should be reviewed before running on untrusted repositories.
+The agent loop is bounded (maximum four passes, ten tool calls per pass) and keeps recent repository context within a small request budget for Groq's on-demand TPM limits. Large files are read in line ranges; earlier tool history is compacted automatically. Tool calls are local to the selected workspace; the agent cannot execute arbitrary shell commands. Harness commands are discovered from project manifests and should be reviewed before running on untrusted repositories.
 
 ## Configuration
 
