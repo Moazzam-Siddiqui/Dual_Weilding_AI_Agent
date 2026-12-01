@@ -14,6 +14,7 @@ from groq import Groq
 from .harness import run_harness
 
 MODEL_DEFAULT = "openai/gpt-oss-120b"
+FALLBACK_MODEL = "openai/gpt-oss-20b"
 MAX_TOOL_CALLS_PER_PASS = 10
 MAX_FILE_BYTES = 160_000
 IGNORED = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
@@ -32,13 +33,48 @@ TOOL_DEFINITIONS = [
 ]
 
 SYSTEMS = {
-    "builder": "You are Forge, a senior software implementation agent. Work in the provided repository using tools. First inspect relevant files, then make the smallest complete change that solves the request. Respect existing conventions, preserve unrelated behavior, and explain design choices. Never claim checks passed unless the harness output confirms it. Do not edit secrets, generated files, or dependency lockfiles unless requested. After changes, summarize files changed and any remaining risks.",
-    "debugger": "You are Sentinel, a senior debugging and reliability agent. Find the root cause before editing; inspect relevant code and existing tests, then make a minimal fix. Pay special attention to edge cases, regressions, security boundaries, and production failures. Use tool output as evidence. Do not suppress failing checks to get a green result. Never claim checks passed unless the harness output confirms it. After changes, summarize root cause, fix, and remaining risks.",
+    "builder": "You are Forge, a senior software implementation agent. Work in the provided repository using tools. First inspect relevant files, then make the smallest complete change that solves the request. For broad requests, identify the highest-impact gaps and work in small, testable steps. Call one tool at a time and use valid JSON matching its schema. Respect existing conventions, preserve unrelated behavior, and explain design choices. Never claim checks passed unless the harness output confirms it. Do not edit secrets, generated files, or dependency lockfiles unless requested. After changes, summarize files changed and any remaining risks.",
+    "debugger": "You are Sentinel, a senior debugging and reliability agent. Find the root cause before editing; inspect relevant code and existing tests, then make a minimal fix. Pay special attention to edge cases, regressions, security boundaries, and production failures. Use tool output as evidence. Call one tool at a time and use valid JSON matching its schema. Do not suppress failing checks to get a green result. Never claim checks passed unless the harness output confirms it. After changes, summarize root cause, fix, and remaining risks.",
 }
 
 
 def get_api_key() -> str | None:
     return os.getenv("GROQ_API_KEYY") or os.getenv("GROQ_API_KEY")
+
+
+class ToolCallGenerationError(RuntimeError):
+    """Groq could not produce a valid tool call after bounded retries."""
+
+
+def _is_tool_parse_failure(exc: Exception) -> bool:
+    body = getattr(exc, "body", None)
+    details = json.dumps(body, default=str) if body is not None else str(exc)
+    details = details.casefold()
+    return "output_parse_failed" in details or "failed_generation" in details or "invalid tool call generated" in details
+
+
+def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None]):
+    attempts = [(model, 0.1), (model, 0.0), (FALLBACK_MODEL, 0.0)]
+    for index, (attempt_model, temperature) in enumerate(attempts):
+        if index:
+            dialogue.append({"role": "user", "content": "The previous tool-call format was rejected. Retry the same task using one tool at a time, valid JSON arguments that match the schema, and a small focused file change. Do not repeat malformed syntax."})
+            emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
+        try:
+            params = {"model": attempt_model, "messages": dialogue, "tools": tools,
+                      "tool_choice": "auto", "parallel_tool_calls": False,
+                      "temperature": temperature, "max_completion_tokens": 6000}
+            if attempt_model.startswith("openai/gpt-oss-"):
+                params.update(include_reasoning=False, reasoning_effort="low" if temperature == 0.0 else "medium")
+            return client.chat.completions.create(**params)
+        except Exception as exc:
+            if not _is_tool_parse_failure(exc):
+                raise
+            if index == len(attempts) - 1:
+                raise ToolCallGenerationError(
+                    "Groq rejected the tool-call format after retries. No malformed call was executed. "
+                    "Try again, split a broad request into smaller tasks, or select another tool-capable model."
+                ) from exc
+    raise AssertionError("unreachable")
 
 
 class RepositoryTools:
@@ -172,17 +208,23 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     tools = RepositoryTools(root, emit)
     before = _snapshot(root)
     client = Groq(api_key=key)
-    dialogue = [{"role": "system", "content": SYSTEMS[mode]}, {"role": "user", "content": f"Repository root: {root}\nTask: {task}\nInspect before changing files. Use repository-relative paths."}]
+    # Groq's GPT-OSS guidance favors putting instructions in a user message, not a system role.
+    dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInspect before changing files. Use repository-relative paths."}]
     tool_definitions = TOOL_DEFINITIONS + [{"type": "function", "function": {"name": "run_harness", "description": "Run repository checks and return exact failures; use after edits.", "parameters": {"type": "object", "properties": {}, "required": []}}}]
     iteration_results = []
     final_text = ""
+    agent_error = ""
 
     for iteration in range(1, max(1, min(max_iterations, 4)) + 1):
         emit(f"Agent pass {iteration} of {max_iterations}")
         calls = 0
         while calls < MAX_TOOL_CALLS_PER_PASS:
-            response = client.chat.completions.create(model=model, messages=dialogue, tools=tool_definitions,
-                                                      tool_choice="auto", temperature=0.1, max_completion_tokens=6000)
+            try:
+                response = _create_completion(client, model, dialogue, tool_definitions, emit)
+            except ToolCallGenerationError as exc:
+                agent_error = str(exc)
+                final_text = agent_error
+                break
             message = response.choices[0].message
             assistant_message = {"role": "assistant", "content": message.content or ""}
             if message.tool_calls:
@@ -206,6 +248,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         emit("Running harness checks")
         report = run_harness(root)
         iteration_results.append(report.to_dict())
+        if agent_error:
+            break
         if report.passed:
             if iteration < max_iterations:
                 # Successful check means the bounded repair loop can stop early.
@@ -216,5 +260,5 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         else:
             final_text += "\n\nThe harness still reports failures after the repair limit. Review the report below before merging."
 
-    return {"summary": final_text, "iterations": iteration_results, "passed": bool(iteration_results and iteration_results[-1]["passed"]), "changes": _changes(before, _snapshot(root))}
+    return {"summary": final_text, "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]), "error": agent_error, "changes": _changes(before, _snapshot(root))}
 

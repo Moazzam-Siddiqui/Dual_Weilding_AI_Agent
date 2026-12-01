@@ -109,7 +109,9 @@ def render_report(mode: str) -> None:
     st.divider()
     st.markdown("#### Agent summary")
     st.markdown(result["summary"] or "The agent completed its tool loop.")
-    if result["passed"]:
+    if result.get("error"):
+        st.warning(result["error"])
+    elif result["passed"]:
         st.success("Harness checks passed.")
     else:
         st.error("Harness checks need attention. Review the output before using this change.")

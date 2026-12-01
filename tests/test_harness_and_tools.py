@@ -79,6 +79,31 @@ class AgentLoopTests(unittest.TestCase):
             self.assertEqual((Path(temp) / "app.py").read_text(encoding="utf-8"), "answer = 42\n")
             self.assertIn("app.py", result["changes"][0]["path"])
 
+    def test_agent_retries_tool_parse_failure_with_fallback_model(self):
+        class FakeGroq:
+            def __init__(self, api_key):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+                self.models = []
+
+            def create(self, **kwargs):
+                self.models.append(kwargs["model"])
+                self.assert_single_tool(kwargs)
+                if len(self.models) < 3:
+                    raise RuntimeError("400 output_parse_failed")
+                message = SimpleNamespace(content="Repository reviewed.", tool_calls=None)
+                return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+            def assert_single_tool(self, kwargs):
+                if kwargs.get("parallel_tool_calls") is not False:
+                    raise AssertionError("tool calls should be serialized")
+                if kwargs["model"].startswith("openai/gpt-oss-") and kwargs.get("include_reasoning") is not False:
+                    raise AssertionError("GPT-OSS reasoning should be hidden for tool calls")
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"GROQ_API_KEYY": "test-only-key"}), patch.object(agent_module, "Groq", FakeGroq):
+            result = agent_module.run_agent("builder", "Review this repository", temp, model="custom-model", max_iterations=1)
+            self.assertFalse(result["error"])
+            self.assertEqual(result["summary"], "Repository reviewed.")
+
 
 class GitHubUrlTests(unittest.TestCase):
     def test_parses_repository_and_branch_links(self):
