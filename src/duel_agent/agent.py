@@ -1,4 +1,4 @@
-"""Groq-powered coding agents with a bounded tool and repair loop."""
+"""Groq-powered implementation and read-only bug triage agents."""
 
 from __future__ import annotations
 
@@ -35,8 +35,8 @@ TOOL_DEFINITIONS = [
 ]
 
 SYSTEMS = {
-    "builder": "You are Forge, a senior software implementation agent. Work in the provided repository using tools. First inspect relevant files, then make the smallest complete change that solves the request. For broad requests, identify the highest-impact gaps and work in small, testable steps. Call one tool at a time and use valid JSON matching its schema. The application automatically runs a fast scan and the full test suite after your pass; do not try to invoke a checker tool. Respect existing conventions, preserve unrelated behavior, and explain design choices. Never claim checks passed unless the harness output confirms it. Do not edit secrets, generated files, or dependency lockfiles unless requested. After changes, summarize files changed and any remaining risks.",
-    "debugger": "You are Sentinel, a senior debugging and reliability agent. Find the root cause before editing; inspect relevant code and existing tests, then make a minimal fix. Pay special attention to edge cases, regressions, security boundaries, and production failures. Use tool output as evidence. Call one tool at a time and use valid JSON matching its schema. The application automatically runs a fast scan and the full test suite after your pass; do not try to invoke a checker tool. Do not suppress failing checks to get a green result. Never claim checks passed unless the harness output confirms it. After changes, summarize root cause, fix, and remaining risks.",
+    "builder": "You are Forge, the implementation agent. The user wants code changed. Inspect the relevant repository files, implement the requested change, and add or update tests where practical. For broad tasks, split the work into small, testable steps. You may create or edit repository files with the write_file tool. Call one tool at a time and use valid JSON matching its schema. The application automatically checks your changes after each pass. Never claim checks passed unless the harness output confirms it. Do not edit secrets or generated files. Summarize changes and any remaining risks.",
+    "debugger": "You are Sentinel, a READ-ONLY bug auditor. Never change, create, delete, or write files. Inspect source and tests; identify likely defects, missing safeguards, and test gaps that need investigation. Do not fix anything. Return prioritized findings, each with: severity (critical/high/medium/low), confidence (confirmed/likely), title, exact file and line evidence, triggering condition or reproduction steps, user/production impact, what to debug next, and the required fix or verification. Separate confirmed harness failures from suspected bugs. Do not invent evidence; if no concrete issue is found, state what you checked and what remains unverified. Call one tool at a time and use valid JSON matching its schema. The application runs a read-only syntax scan after your audit; do not claim the full test suite ran.",
 }
 
 
@@ -87,10 +87,13 @@ def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) ->
 def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None]):
     attempts = [(model, 0.1), (model, 0.0), (FALLBACK_MODEL, 0.0)]
     max_output_tokens = 2_000
+    read_only = not any(tool.get("function", {}).get("name") == "write_file" for tool in tools)
     for index, (attempt_model, temperature) in enumerate(attempts):
         _compact_dialogue(dialogue, MAX_DIALOGUE_CHARS if index == 0 else 6_000)
         if index:
-            dialogue.append({"role": "user", "content": "The prior request exceeded the model limit or its tool-call format was rejected. Continue the same task with concise, valid JSON tool calls and small file changes."})
+            continuation = ("Retry the same read-only audit with concise, valid JSON tool calls. Do not modify files." if read_only else
+                            "Retry the same implementation task with concise, valid JSON tool calls and small focused file changes.")
+            dialogue.append({"role": "user", "content": f"The prior request exceeded the model limit or its tool-call format was rejected. {continuation}"})
             emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
         try:
             params = {"model": attempt_model, "messages": dialogue, "tools": tools,
@@ -117,9 +120,10 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
 
 
 class RepositoryTools:
-    def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None):
+    def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *, read_only: bool = False):
         self.root = Path(root).expanduser().resolve()
         self.on_event = on_event or (lambda _message: None)
+        self.read_only = read_only
 
     def _path(self, value: str) -> Path:
         path = (self.root / value).resolve()
@@ -140,6 +144,8 @@ class RepositoryTools:
 
     def dispatch(self, name: str, arguments: dict) -> str:
         try:
+            if self.read_only and name == "write_file":
+                return "Denied: Sentinel is read-only and cannot modify repository files."
             if name == "list_files":
                 limit = max(1, min(int(arguments.get("limit", 150)), 250))
                 files = []
@@ -230,7 +236,7 @@ def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, st
 
 def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DEFAULT,
               max_iterations: int = 3, on_event: Callable[[str], None] | None = None) -> dict:
-    """Run tool calls and harness-feedback repair passes; edits are applied in the selected repo."""
+    """Run Forge implementation passes or a single read-only Sentinel audit."""
     if mode not in SYSTEMS:
         raise ValueError("Choose builder or debugger mode.")
     key = get_api_key()
@@ -242,18 +248,20 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     if not root.is_dir():
         raise ValueError("Choose an existing repository folder.")
     emit = on_event or (lambda _message: None)
-    tools = RepositoryTools(root, emit)
+    read_only = mode == "debugger"
+    tools = RepositoryTools(root, emit, read_only=read_only)
     before = _snapshot(root)
     client = Groq(api_key=key)
     # Groq's GPT-OSS guidance favors putting instructions in a user message, not a system role.
     dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInspect before changing files. Use repository-relative paths."}]
-    tool_definitions = TOOL_DEFINITIONS
+    tool_definitions = [tool for tool in TOOL_DEFINITIONS if not (read_only and tool["function"]["name"] == "write_file")]
     iteration_results = []
     final_text = ""
     agent_error = ""
+    iteration_limit = 1 if read_only else max(1, min(max_iterations, 4))
 
-    for iteration in range(1, max(1, min(max_iterations, 4)) + 1):
-        emit(f"Agent pass {iteration} of {max_iterations}")
+    for iteration in range(1, iteration_limit + 1):
+        emit("Sentinel audit (read-only)" if read_only else f"Forge implementation pass {iteration} of {iteration_limit}")
         calls = 0
         while calls < MAX_TOOL_CALLS_PER_PASS:
             try:
@@ -282,15 +290,17 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
             if calls >= MAX_TOOL_CALLS_PER_PASS:
                 dialogue.append({"role": "user", "content": "Tool-call limit reached for this pass. Summarize current work and stop."})
 
-        emit("Quick syntax scan")
+        emit("Read-only syntax scan" if read_only else "Quick syntax scan")
         quick_report = run_harness(root, full=False)
-        if quick_report.passed:
+        if quick_report.passed and not read_only:
             emit("Running full test suite")
             report = run_harness(root, full=True)
         else:
             report = quick_report
         iteration_results.append(report.to_dict())
         if agent_error:
+            break
+        if read_only:
             break
         if report.passed:
             if iteration < max_iterations:

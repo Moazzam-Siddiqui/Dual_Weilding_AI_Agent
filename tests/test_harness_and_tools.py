@@ -71,6 +71,13 @@ class RepositoryToolTests(unittest.TestCase):
             self.assertIn("protected", tools.dispatch("read_file", {"path": ".env"}))
             self.assertNotIn(".env", tools.dispatch("list_files", {}))
 
+    def test_read_only_tools_reject_file_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tools = RepositoryTools(temp, read_only=True)
+            result = tools.dispatch("write_file", {"path": "bugfix.py", "content": "fixed = True", "reason": "test"})
+            self.assertIn("read-only", result)
+            self.assertFalse((Path(temp) / "bugfix.py").exists())
+
 
 class AgentLoopTests(unittest.TestCase):
     def test_agent_tool_loop_writes_file_runs_harness_and_returns_diff(self):
@@ -118,6 +125,26 @@ class AgentLoopTests(unittest.TestCase):
             result = agent_module.run_agent("builder", "Review this repository", temp, model="custom-model", max_iterations=1)
             self.assertFalse(result["error"])
             self.assertEqual(result["summary"], "Repository reviewed.")
+
+    def test_sentinel_is_audit_only_and_has_no_write_tool(self):
+        class FakeGroq:
+            def __init__(self, api_key):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+            def create(self, **kwargs):
+                names = {tool["function"]["name"] for tool in kwargs["tools"]}
+                if "write_file" in names:
+                    raise AssertionError("Sentinel must not receive the write tool")
+                if "read-only" not in kwargs["messages"][0]["content"].casefold():
+                    raise AssertionError("Sentinel's audit instructions must be explicit")
+                message = SimpleNamespace(content="## High: error path is unhandled\nEvidence: app.py:12", tool_calls=None)
+                return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"GROQ_API_KEYY": "test-only-key"}), patch.object(agent_module, "Groq", FakeGroq):
+            result = agent_module.run_agent("debugger", "Audit for bugs", temp)
+            self.assertIn("High", result["summary"])
+            self.assertEqual(result["changes"], [])
+            self.assertTrue(result["passed"])
 
     def test_agent_retries_tpm_limit_with_shorter_context_and_output(self):
         class FakeClient:

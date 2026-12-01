@@ -111,6 +111,8 @@ def render_report(mode: str) -> None:
     st.markdown(result["summary"] or "The agent completed its tool loop.")
     if result.get("error"):
         st.warning(result["error"])
+    elif mode == "debugger":
+        st.info("Read-only audit complete. Sentinel did not modify repository files.")
     elif result["passed"]:
         st.success("Harness checks passed.")
     else:
@@ -123,9 +125,11 @@ def render_report(mode: str) -> None:
             for change in changes:
                 st.markdown(f"**{change['path']}**")
                 st.code(change["diff"], language="diff")
-    with st.expander("Harness report", expanded=not result["passed"]):
+    report_title = "Audit checks" if mode == "debugger" else "Harness report"
+    with st.expander(report_title, expanded=not result["passed"]):
         for pass_no, report in enumerate(result["iterations"], 1):
-            st.markdown(f"**Repair pass {pass_no}** · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
+            pass_title = "Audit scan" if mode == "debugger" else f"Implementation pass {pass_no}"
+            st.markdown(f"**{pass_title}** · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
             for check in report["checks"]:
                 st.markdown(f"`{check['status'].upper()}` &nbsp; **{check['name']}** — {check['summary']}", unsafe_allow_html=True)
                 if check.get("details"):
@@ -136,20 +140,28 @@ def render_report(mode: str) -> None:
 
 def render_agent(mode: str, kicker: str, title: str, description: str, placeholder: str) -> None:
     st.markdown(f'<div class="agent-card"><div class="agent-kicker">{kicker}</div><div class="agent-title">{title}</div><p class="agent-copy">{description}</p></div>', unsafe_allow_html=True)
-    task = st.text_area("Task brief", key=f"{mode}_task", height=115, placeholder=placeholder,
-                        disabled=not repo, help="The agent reads and edits files in the connected repository checkout.")
+    task_label = "Build request" if mode == "builder" else "Optional audit focus"
+    task = st.text_area(task_label, key=f"{mode}_task", height=115, placeholder=placeholder,
+                        disabled=not repo, help="Forge edits code. Sentinel only reads the repository and reports prioritized findings.")
     with st.expander("Run controls"):
         col_model, col_passes = st.columns([3, 1])
         with col_model:
             model = st.text_input("Groq model", value=MODEL_DEFAULT, key=f"{mode}_model")
-        with col_passes:
-            iterations = st.slider("Repair passes", 1, 4, 3, key=f"{mode}_iterations")
-    disabled = not (repo and key_ready and task.strip())
-    if st.button(f"Run {title}", key=f"{mode}_run", type="primary", use_container_width=True, disabled=disabled):
+        if mode == "builder":
+            with col_passes:
+                iterations = st.slider("Repair passes", 1, 4, 3, key=f"{mode}_iterations")
+        else:
+            iterations = 1
+            st.caption("Read-only: Sentinel cannot apply changes.")
+    effective_task = task.strip() or "Perform a read-only bug and debug-readiness audit. Report prioritized findings with file and line evidence, impact, reproduction steps, and the required next debugging or fix action."
+    disabled = not (repo and key_ready and (task.strip() or mode == "debugger"))
+    action_label = "Run Forge" if mode == "builder" else "Run Sentinel audit"
+    if st.button(action_label, key=f"{mode}_run", type="primary", use_container_width=True, disabled=disabled):
         try:
             events: list[str] = []
-            with st.spinner(f"{title} is inspecting the repository and checking its work…"):
-                result = run_agent(mode, task, repo["workspace"], model=model, max_iterations=iterations, on_event=events.append)
+            action = "implementing your request" if mode == "builder" else "auditing for bugs (read-only)"
+            with st.spinner(f"{title} is {action}…"):
+                result = run_agent(mode, effective_task, repo["workspace"], model=model, max_iterations=iterations, on_event=events.append)
             st.session_state[f"{mode}_result"] = result
             st.session_state[f"{mode}_events"] = events
             refreshed = connect_github_repo(repo["url"])
@@ -164,9 +176,9 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
 
 
 with build_tab:
-    render_agent("builder", "Agent 01 · Implementation", "Forge", "Turns a feature brief into a focused code change, then runs the repository checks.", "Example: Add CSV export to the monthly report. Cover empty data and add tests.")
+    render_agent("builder", "Agent 01 · Writes code", "Forge", "Implements the feature or fix you ask for. Forge is the only agent that can change repository files, then it checks the result.", "Example: Add CSV export to the monthly report. Handle empty data and include tests.")
 with debug_tab:
-    render_agent("debugger", "Agent 02 · Reliability", "Sentinel", "Follows failing behavior to its root cause, applies a minimal fix, and checks for regressions.", "Describe the bug, steps to reproduce, expected behavior, and any error output.")
+    render_agent("debugger", "Agent 02 · Read-only review", "Sentinel", "Finds and prioritizes bugs, explains the evidence and impact, and tells you exactly what to reproduce, debug, fix, or test next. Sentinel never edits files.", "Optional: focus on a specific module, error, or risk. Leave blank for a repository-wide bug audit.")
 with checks_tab:
     st.markdown('<div class="agent-card"><div class="agent-kicker">Quality gate · local checks</div><div class="agent-title">Production Harness</div><p class="agent-copy">Run the checks discoverable from this repository and inspect exact failures before shipping.</p></div>', unsafe_allow_html=True)
     check_level = st.radio("Check level", ["Quick scan", "Full suite"], horizontal=True, key="check_level",

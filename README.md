@@ -2,11 +2,11 @@
 
 A practical coding workbench with two Groq-powered agents and a lightweight production-code harness. Paste a public GitHub repository URL in the app to clone it into an isolated local workspace.
 
-- **Forge (Build Agent):** implements a feature or routine coding request in the selected repository.
-- **Sentinel (Bug Hunter):** investigates a failure, fixes the likely root cause, and checks for regressions.
+- **Forge (Build Agent):** implements a feature or routine coding request in the selected repository, then checks the change.
+- **Sentinel (Bug Auditor):** read-only review that reports prioritized bugs with file/line evidence, impact, repro steps, and the next debugging or fix action. Sentinel cannot write files.
 - **Production Harness:** discovers project checks, checks Python syntax, runs available tests, and returns readable failure output.
 
-Both agents use Groq tool calling to inspect files and make repository-relative edits. After each agent pass, the harness runs and its failures are sent back to the agent for up to four bounded passes. File operations are confined to the selected repository, credential files are protected, and the app never installs project dependencies. Review the displayed diff and report before committing.
+Both agents use Groq tool calling to inspect repository files. Only Forge receives the file-writing tool. After each Forge pass, the harness runs and its failures are sent back for up to four bounded passes. Sentinel runs a read-only syntax scan and reports findings without running project tests or changing files. File operations are confined to the selected repository, credential files are protected, and the app never installs project dependencies. Review the displayed diff and report before committing.
 
 ## Run locally
 
@@ -31,8 +31,8 @@ The same environment variable can be configured as a deployment secret. The app 
 
 1. Open **Production Harness** and run the checks against this repo or a sample project. Point out the check status and exact output.
 2. Open **Forge** and ask for a small, visible change in a demo repository. Show the file activity, harness result, and working-tree diff.
-3. Open **Sentinel** on a repository with an intentional failing test or describe a reproducible bug. Show its root-cause inspection, repair pass, and rerun.
-4. Explain that the harness performs repeatable checks, while the agents reduce time spent reading unfamiliar files and chasing failures manually.
+3. Open **Sentinel** and run a repository-wide audit or focus it on a bug. Show the prioritized findings, file/line evidence, repro steps, impact, and required debugging or fix actions. Confirm that no files changed.
+4. Explain that Forge implements the selected fix, Sentinel tells the team what to investigate, and the harness runs repeatable checks.
 
 ## Harness behavior and limits
 
