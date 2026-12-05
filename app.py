@@ -125,6 +125,30 @@ st.markdown('<p class="section-label" style="margin-top:2rem">02 &nbsp; Choose a
 build_tab, debug_tab, checks_tab = st.tabs(["Build · Forge", "Debug · Sentinel", "Quality · Harness"])
 
 
+def humanize_agent_event(event: str) -> str:
+    if event.startswith("Tool: list_files"):
+        return "Mapping the repository structure"
+    if event.startswith("Tool: read_file"):
+        return "Opening a source file for inspection"
+    if event.startswith("Tool: search_code"):
+        return "Searching source for related code paths"
+    if event.startswith("Tool: write_file"):
+        return "Forge is preparing a code change"
+    if event.startswith("Read "):
+        return event
+    if event.startswith("Wrote "):
+        return "Changed " + event[6:]
+    if event.startswith("Quick syntax scan") or event.startswith("Read-only syntax scan"):
+        return "Checking source syntax and project structure"
+    if event.startswith("Running full test suite"):
+        return "Running the repository's configured tests"
+    if event.startswith("Preparing evidence-based audit summary"):
+        return "Writing Sentinel's findings from collected evidence"
+    if event.startswith("Preparing implementation summary"):
+        return "Summarizing the implementation and verification"
+    return event
+
+
 def render_check_report(report: dict) -> None:
     checks = report.get("checks", [])
     counts = {status: sum(check.get("status") == status for check in checks) for status in ("passed", "failed", "skipped", "warning")}
@@ -153,8 +177,23 @@ def render_report(mode: str) -> None:
     if not result:
         return
     st.divider()
-    st.markdown("#### Agent summary")
+    st.markdown("#### Sentinel findings" if mode == "debugger" else "#### Forge implementation")
     st.markdown(result["summary"] or "The agent completed its tool loop.")
+    latest_report = result.get("iterations", [])[-1] if result.get("iterations") else {"checks": []}
+    checks = latest_report.get("checks", [])
+    passed_checks = sum(check.get("status") == "passed" for check in checks)
+    skipped_checks = sum(check.get("status") in {"skipped", "warning"} for check in checks)
+    if mode == "debugger":
+        reviewed = {event.split(" lines ", 1)[0][5:] for event in st.session_state.get(f"{mode}_events", []) if event.startswith("Read ")}
+        metrics = st.columns(3)
+        metrics[0].metric("Files reviewed", len(reviewed))
+        metrics[1].metric("Checks passed", passed_checks)
+        metrics[2].metric("Checks skipped", skipped_checks)
+    else:
+        metrics = st.columns(3)
+        metrics[0].metric("Files changed", len(result.get("changes", [])))
+        metrics[1].metric("Checks passed", passed_checks)
+        metrics[2].metric("Checks skipped", skipped_checks)
     if result.get("error"):
         st.warning(result["error"])
     elif mode == "debugger":
@@ -175,14 +214,19 @@ def render_report(mode: str) -> None:
             for change in changes:
                 st.markdown(f"**{change['path']}**")
                 st.code(change["diff"], language="diff")
-    report_title = "Audit checks" if mode == "debugger" else "Harness report"
+    report_title = "Sentinel's read-only verification" if mode == "debugger" else "Forge's harness verification"
     with st.expander(report_title, expanded=not result["passed"]):
         for pass_no, report in enumerate(result["iterations"], 1):
             pass_title = "Audit scan" if mode == "debugger" else f"Implementation pass {pass_no}"
             st.markdown(f"#### {pass_title} · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
             render_check_report(report)
-    with st.expander("Agent activity"):
-        st.code("\n".join(st.session_state.get(f"{mode}_events", [])) or "No tool activity recorded.", language="text")
+    with st.expander("Work trace", expanded=True):
+        events = st.session_state.get(f"{mode}_events", [])
+        if events:
+            for event in events:
+                st.markdown(f"- {humanize_agent_event(event)}")
+        else:
+            st.caption("No tool activity recorded.")
 
 
 def render_agent(mode: str, kicker: str, title: str, description: str, placeholder: str) -> None:
@@ -204,16 +248,27 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
     disabled = not (repo and key_ready and (task.strip() or mode == "debugger"))
     action_label = "Run Forge" if mode == "builder" else "Run Sentinel audit"
     if st.button(action_label, key=f"{mode}_run", type="primary", use_container_width=True, disabled=disabled):
+        events: list[str] = []
         try:
-            events: list[str] = []
-            action = "implementing your request" if mode == "builder" else "auditing for bugs (read-only)"
-            with st.spinner(f"{title} is {action}…"):
-                result = run_agent(mode, effective_task, repo["workspace"], model=model, max_iterations=iterations, on_event=events.append)
+            action = "Inspecting the repository" if mode == "builder" else "Reviewing code for bugs (read-only)"
+            with st.status(f"{title}: {action}", expanded=True) as run_status:
+                def report_event(event: str) -> None:
+                    events.append(event)
+                    run_status.write(humanize_agent_event(event))
+                    run_status.update(label=f"{title}: {humanize_agent_event(event)}", state="running", expanded=True)
+
+                try:
+                    result = run_agent(mode, effective_task, repo["workspace"], model=model, max_iterations=iterations, on_event=report_event)
+                except Exception:
+                    run_status.update(label=f"{title} stopped with an error", state="error", expanded=True)
+                    raise
+                run_status.update(label=f"{title} finished", state="complete", expanded=False)
             st.session_state[f"{mode}_result"] = result
             st.session_state[f"{mode}_events"] = events
             refreshed = connect_github_repo(repo["url"])
             st.session_state["github_repo"] = refreshed
         except Exception as exc:
+            st.session_state[f"{mode}_events"] = events
             st.error(f"Agent stopped: {exc}")
     if not repo:
         st.caption("Connect a GitHub repository before starting this agent.")
