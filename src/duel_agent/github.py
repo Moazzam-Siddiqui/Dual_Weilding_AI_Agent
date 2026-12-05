@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import difflib
 import re
 import subprocess
 import tempfile
@@ -103,4 +104,38 @@ def connect_github_repo(value: str) -> dict:
     return {**info, "workspace": str(target), "branch_name": branch_name,
             "commit": commit, "dirty": bool(changes), "change_count": len(changes.splitlines()),
             "action": action}
+
+
+def get_local_checkout_changes(workspace: str | Path) -> tuple[list[str], str]:
+    """Return a reviewable patch for tracked edits and untracked text files."""
+    root = Path(workspace).expanduser().resolve()
+    status = _git_output(["status", "--short", "--untracked-files=all"], root)
+    names = [line[3:].strip() for line in status.splitlines() if len(line) > 3]
+    tracked = subprocess.run(["git", "diff", "--no-ext-diff", "HEAD", "--", "."], cwd=root,
+                             capture_output=True, text=True, timeout=20)
+    if tracked.returncode != 0:
+        raise GitHubRepoError("Could not create a diff for the local checkout.")
+    parts = [tracked.stdout] if tracked.stdout.strip() else []
+    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root,
+                               capture_output=True, text=True, timeout=20)
+    if untracked.returncode != 0:
+        raise GitHubRepoError("Could not list new files in the local checkout.")
+    for raw_name in untracked.stdout.split("\0"):
+        if not raw_name:
+            continue
+        relative = Path(raw_name)
+        path = (root / relative).resolve()
+        if root not in path.parents or path.name.lower().startswith(".env") or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}:
+            continue
+        try:
+            if not path.is_file() or path.stat().st_size > 160_000:
+                continue
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = content.splitlines()
+        patch = "\n".join(difflib.unified_diff([], lines, fromfile="/dev/null", tofile=f"b/{relative.as_posix()}", lineterm=""))
+        if patch:
+            parts.append(patch)
+    return names, "\n\n".join(parts)[:100_000]
 

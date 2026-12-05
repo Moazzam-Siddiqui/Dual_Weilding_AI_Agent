@@ -41,11 +41,78 @@ class HarnessTests(unittest.TestCase):
             (root / ".git").mkdir()
             (root / ".git" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
             report = run_harness(root, full=False)
+            self.assertEqual(report.mode, "quick")
             self.assertTrue(report.passed)
             tests = next(check for check in report.checks if check.name == "Python tests")
             self.assertEqual(tests.status, "skipped")
             syntax = next(check for check in report.checks if check.name == "Python syntax")
             self.assertEqual(syntax.summary, "Parsed 2 Python files successfully.")
+
+    def test_harness_checks_static_site_markup_and_css(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "index.html").write_text("<!doctype html><html lang='en'><head><title>Site</title><meta name='viewport' content='width=device-width, initial-scale=1'><link rel='stylesheet' href='style.css'></head><body><main id='main'><h1>Welcome</h1><a href='#main'>Start</a></main></body></html>", encoding="utf-8")
+            (root / "style.css").write_text("main { color: #fff; }\n", encoding="utf-8")
+            report = run_harness(root, full=False)
+            self.assertTrue(report.passed)
+            self.assertEqual({check.name for check in report.checks}, {"HTML structure", "CSS structure", "Test execution"})
+
+    def test_harness_reports_broken_html_links_and_css_blocks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "index.html").write_text("<!doctype html><html><head><link rel='stylesheet' href='missing.css'></head><body><h1 id='x'>One</h1><h1 id='x'>Two</h1><img src='image.png'></body></html>", encoding="utf-8")
+            (root / "style.css").write_text(".card { color: red;\n", encoding="utf-8")
+            report = run_harness(root, full=False)
+            self.assertFalse(report.passed)
+            self.assertIn("missing.css", report.failures[0].details)
+            css = next(check for check in report.failures if check.name == "CSS structure")
+            self.assertIn("unclosed", css.details)
+
+    def test_harness_detects_nested_devops_manifests_and_placeholder_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "app"
+            app.mkdir()
+            (app / "package.json").write_text(json.dumps({"scripts": {"test": "echo \\\"Error: no test specified\\\" && exit 1"}}), encoding="utf-8")
+            (app / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+            (root / "docker").mkdir()
+            (root / "docker" / "Dockerfile").write_text("FROM node:20\n", encoding="utf-8")
+            (root / "jenkins").mkdir()
+            (root / "jenkins" / "Jenkinsfile").write_text("pipeline { agent any }\n", encoding="utf-8")
+            report = run_harness(root, full=False)
+            self.assertTrue(report.passed)
+            detection = next(check for check in report.checks if check.name == "Project detection")
+            self.assertIn("Node package: app", detection.summary)
+            self.assertIn("Docker: docker/Dockerfile", detection.summary)
+            self.assertIn("Jenkins pipeline: jenkins/Jenkinsfile", detection.summary)
+            node_tests = next(check for check in report.checks if check.name.startswith("Node tests"))
+            self.assertEqual(node_tests.status, "skipped")
+            self.assertIn("placeholder", node_tests.summary)
+            quick_test_execution = next(check for check in report.checks if check.name == "Test execution")
+            self.assertIn("Quick scan", quick_test_execution.summary)
+
+            full_report = run_harness(root, full=True)
+            self.assertEqual(full_report.mode, "full")
+            full_test_execution = next(check for check in full_report.checks if check.name == "Test execution")
+            self.assertIn("no runnable automated test suites", full_test_execution.summary)
+            self.assertNotEqual(quick_test_execution.summary, full_test_execution.summary)
+            self.assertIn("QUICK SCAN", report.to_markdown())
+            self.assertIn("FULL SUITE", full_report.to_markdown())
+
+    def test_harness_fails_invalid_json_yaml_and_dockerfile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "app").mkdir()
+            (root / "app" / "package.json").write_text('{ "scripts": ', encoding="utf-8")
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "ci.yml").write_text("jobs: [broken\n", encoding="utf-8")
+            (root / "Dockerfile").write_text("BROKEN command\n", encoding="utf-8")
+            report = run_harness(root, full=False)
+            self.assertFalse(report.passed)
+            failed_names = {check.name for check in report.failures}
+            self.assertIn("JSON configuration", failed_names)
+            self.assertIn("YAML configuration", failed_names)
+            self.assertIn("Dockerfile structure", failed_names)
 
 
 class RepositoryToolTests(unittest.TestCase):
@@ -150,6 +217,27 @@ class AgentLoopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"GROQ_API_KEYY": "test-only-key"}), patch.object(agent_module, "Groq", FakeGroq):
             result = agent_module.run_agent("debugger", "Audit for bugs", temp)
             self.assertIn("High", result["summary"])
+            self.assertEqual(result["changes"], [])
+            self.assertTrue(result["passed"])
+
+    def test_sentinel_always_generates_final_report_after_read_budget(self):
+        class FakeGroq:
+            def __init__(self, api_key):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+                self.calls = 0
+
+            def create(self, **kwargs):
+                self.calls += 1
+                if "tools" not in kwargs:
+                    message = SimpleNamespace(content="## Confirmed bug\\n- `app.js:12`: unhealthy state never recovers.", tool_calls=None)
+                    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+                call = SimpleNamespace(id=f"call-{self.calls}", function=SimpleNamespace(name="list_files", arguments=json.dumps({"limit": 5})))
+                message = SimpleNamespace(content=None, tool_calls=[call])
+                return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"GROQ_API_KEYY": "test-only-key"}), patch.object(agent_module, "Groq", FakeGroq):
+            result = agent_module.run_agent("debugger", "Audit for bugs", temp)
+            self.assertIn("Confirmed bug", result["summary"])
             self.assertEqual(result["changes"], [])
             self.assertTrue(result["passed"])
 

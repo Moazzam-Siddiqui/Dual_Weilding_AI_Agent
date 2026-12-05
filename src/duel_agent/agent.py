@@ -16,6 +16,7 @@ from .harness import run_harness
 MODEL_DEFAULT = "openai/gpt-oss-120b"
 FALLBACK_MODEL = "openai/gpt-oss-20b"
 MAX_TOOL_CALLS_PER_PASS = 10
+MAX_AUDIT_TOOL_CALLS = 7
 MAX_FILE_BYTES = 160_000
 MAX_TOOL_RESULT_CHARS = 3_500
 MAX_DIALOGUE_CHARS = 6_000
@@ -47,7 +48,7 @@ TOOL_DEFINITIONS = [
 
 SYSTEMS = {
     "builder": "You are Forge, the implementation agent. The user wants code changed. Inspect the relevant repository files, implement the requested change, and add or update tests where practical. For broad tasks, split the work into small, testable steps. You may create or edit repository files with the write_file tool. Call one tool at a time and use valid JSON matching its schema. The application automatically checks your changes after each pass. Never claim checks passed unless the harness output confirms it. Do not edit secrets or generated files. Summarize changes and any remaining risks.",
-    "debugger": "You are Sentinel, a READ-ONLY bug auditor. Never change, create, delete, or write files. Inspect source and tests; identify likely defects, missing safeguards, and test gaps that need investigation. Do not fix anything. Return prioritized findings, each with: severity (critical/high/medium/low), confidence (confirmed/likely), title, exact file and line evidence, triggering condition or reproduction steps, user/production impact, what to debug next, and the required fix or verification. Separate confirmed harness failures from suspected bugs. Do not invent evidence; if no concrete issue is found, state what you checked and what remains unverified. Call one tool at a time and use valid JSON matching its schema. The application runs a read-only syntax scan after your audit; do not claim the full test suite ran.",
+    "debugger": "You are Sentinel, a READ-ONLY bug investigator. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
 }
 
 
@@ -80,18 +81,36 @@ def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) ->
     if _dialogue_size(dialogue) <= budget:
         return
     first = dialogue[0]
-    observations = [str(message.get("content") or "") for message in dialogue[1:] if message.get("role") == "tool"]
+    call_labels: dict[str, str] = {}
+    observations: list[tuple[str, str]] = []
+    for message in dialogue[1:]:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls", []):
+                function = call.get("function", {})
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                label = str(args.get("path") or function.get("name") or "tool result")
+                call_labels[call.get("id", "")] = label
+        elif message.get("role") == "tool":
+            label = call_labels.get(message.get("tool_call_id", ""), "tool result")
+            observations.append((label, str(message.get("content") or "")))
     kept = []
     remaining = max(2_000, budget - len(str(first.get("content") or "")) - 500)
-    for observation in reversed(observations):
+    seen_paths: set[str] = set()
+    for label, observation in reversed(observations):
         if remaining <= 0:
             break
-        excerpt = observation[-min(1_800, remaining):]
+        if label in seen_paths and label != "list_files":
+            continue
+        seen_paths.add(label)
+        excerpt = f"Evidence from {label}:\n{observation[-min(1_500, remaining - min(200, remaining)):] if remaining > 200 else observation[-remaining:]}"
         if not excerpt:
             continue
         kept.append(excerpt)
         remaining -= len(excerpt) + 48
-    context = "Earlier tool-call history was compacted to stay within Groq's TPM limit. Re-read files if needed. Recent tool results:\n\n" + "\n\n---\n\n".join(reversed(kept))
+    context = "Earlier tool-call history was compacted to fit Groq's TPM limit. Evidence entries are labeled with their repository-relative paths. Do not claim a file was inspected unless it appears below.\n\n" + "\n\n---\n\n".join(reversed(kept))
     dialogue[:] = [first, {"role": "user", "content": context}]
 
 
@@ -128,6 +147,22 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
                 _compact_dialogue(dialogue, 3_800)
                 max_output_tokens = 900
     raise AssertionError("unreachable")
+
+
+def _create_summary(client: Groq, model: str, dialogue: list[dict]) -> str:
+    """Request a final text response after the bounded tool loop, with no tools available."""
+    _compact_dialogue(dialogue, 6_000)
+    last_error = None
+    for summary_model in dict.fromkeys((model, FALLBACK_MODEL)):
+        params = {"model": summary_model, "messages": dialogue, "temperature": 0.1, "max_completion_tokens": 1_500}
+        if summary_model.startswith("openai/gpt-oss-"):
+            params.update(include_reasoning=False, reasoning_effort="low")
+        try:
+            response = client.chat.completions.create(**params)
+            return (response.choices[0].message.content or "").strip()
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(f"Could not generate the final agent summary: {last_error}")
 
 
 class RepositoryTools:
@@ -180,7 +215,8 @@ class RepositoryTools:
                 count = max(1, min(int(arguments.get("max_lines") or 120), 120))
                 excerpt = lines[start - 1:start - 1 + count]
                 self.on_event(f"Read {path.relative_to(self.root).as_posix()} lines {start}-{start + len(excerpt) - 1}")
-                return f"File has {len(lines)} lines. Showing lines {start}-{start + len(excerpt) - 1}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(excerpt, start))
+                relative = path.relative_to(self.root).as_posix()
+                return f"File: {relative}\nFile has {len(lines)} lines. Showing lines {start}-{start + len(excerpt) - 1}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(excerpt, start))
             if name == "search_code":
                 needle = str(arguments["query"])
                 limit = max(1, min(int(arguments.get("limit") or 80), 150))
@@ -274,7 +310,9 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     for iteration in range(1, iteration_limit + 1):
         emit("Sentinel audit (read-only)" if read_only else f"Forge implementation pass {iteration} of {iteration_limit}")
         calls = 0
-        while calls < MAX_TOOL_CALLS_PER_PASS:
+        tool_call_limit = MAX_AUDIT_TOOL_CALLS if read_only else MAX_TOOL_CALLS_PER_PASS
+        budget_reached = False
+        while calls < tool_call_limit:
             try:
                 response = _create_completion(client, model, dialogue, tool_definitions, emit)
             except ToolCallGenerationError as exc:
@@ -298,8 +336,18 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 emit(f"Tool: {call.function.name}")
                 result = tools.dispatch(call.function.name, args)
                 dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:MAX_TOOL_RESULT_CHARS]})
-            if calls >= MAX_TOOL_CALLS_PER_PASS:
-                dialogue.append({"role": "user", "content": "Tool-call limit reached for this pass. Summarize current work and stop."})
+            if calls >= tool_call_limit:
+                dialogue.append({"role": "user", "content": "The read/write tool-call budget for this pass is exhausted. Do not call more tools. Summarize what you accomplished using only the evidence already collected. For an audit, list confirmed findings and clearly labeled unverified risks; do not repeat harness status."})
+                budget_reached = True
+                break
+
+        if not final_text and (budget_reached or read_only):
+            emit("Preparing evidence-based audit summary" if read_only else "Preparing implementation summary")
+            try:
+                final_text = _create_summary(client, model, dialogue)
+            except Exception as exc:
+                final_text = "The tool-call limit was reached, but the final summary request failed. Review the activity and harness report for the evidence collected."
+                agent_error = str(exc)
 
         emit("Read-only syntax scan" if read_only else "Quick syntax scan")
         quick_report = run_harness(root, full=False)

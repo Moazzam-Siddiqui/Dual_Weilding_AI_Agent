@@ -27,6 +27,16 @@ streamlit run app.py
 
 The same environment variable can be configured as a deployment secret. The app reads it from the process environment; never put a key in source control.
 
+## Deploy to Render
+
+The root `render.yaml` is a Render Blueprint for the native Python runtime. It installs `requirements.txt`, starts Streamlit on Render's `PORT` bound to `0.0.0.0`, and uses Streamlit's health endpoint. The `.python-version` file selects the same Python version for Render and GitHub Actions.
+
+1. Push the `main` branch to GitHub.
+2. In Render, create a new Blueprint from this repository and apply `render.yaml`.
+3. Add `GROQ_API_KEYY` as a secret when prompted (or set it in the service's Environment page). The key is not stored in Git.
+
+Local runs continue to use `.env`; Render uses its environment variable. See [Render Blueprints](https://render.com/docs/blueprint-spec) and [Streamlit deployment guidance](https://render.com/articles/deploy-streamlit-gradio-localhost-to-live).
+
 ## Live demo walkthrough
 
 1. Open **Production Harness** and run the checks against this repo or a sample project. Point out the check status and exact output.
@@ -36,7 +46,7 @@ The same environment variable can be configured as a deployment secret. The app 
 
 ## Harness behavior and limits
 
-The harness prunes generated folders such as `.git`, `node_modules`, and build outputs while scanning. Its quick mode parses Python source without writing bytecode and skips test suites. Full mode also runs `pytest`, an npm test script, or Node's built-in test runner when discovered. Independent Python and Node suites run concurrently; each subprocess has a 90-second timeout. It does not install tools or dependencies. Projects needing database services, secrets, browsers, or special setup may need their normal CI checks configured separately.
+The harness prunes generated folders such as `.git`, `node_modules`, and build outputs while scanning. It discovers nested Node, Python, Go, Rust, Maven, Gradle, and .NET manifests; Dockerfiles; Jenkins pipelines; and GitHub Actions workflows. It checks Python/JavaScript/shell syntax, JSON/YAML/TOML configuration syntax, basic Dockerfile structure, HTML structure/local links, and CSS delimiter balance. Full mode runs discovered Python, Node, Go, Rust, Maven, Gradle, and .NET test commands when their toolchains are installed. Placeholder npm test scripts and unavailable linters are reported as skipped, not passed. Optional Dockerfile lint runs only when `hadolint` is installed; Jenkins pipeline validation is reported as unavailable. Independent checks run concurrently; each subprocess has a 90-second timeout. It does not install tools or build/deploy containers. Projects needing database services, secrets, browsers, or special setup may need their normal CI checks configured separately.
 
 Run a fast scan locally with `python scripts/check_repo.py . --quick`; use `python scripts/check_repo.py .` for the full suite. A GitHub Actions workflow runs full checks on pushes and pull requests; it does not need the Groq key.
 

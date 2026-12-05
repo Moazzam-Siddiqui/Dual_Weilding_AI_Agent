@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 load_dotenv(ROOT / ".env")
 
 from duel_agent.agent import MODEL_DEFAULT, get_api_key, run_agent  # noqa: E402
-from duel_agent.github import GitHubRepoError, connect_github_repo  # noqa: E402
+from duel_agent.github import GitHubRepoError, connect_github_repo, get_local_checkout_changes  # noqa: E402
 from duel_agent.harness import run_harness  # noqa: E402
 
 st.set_page_config(page_title="Dual Weilding | Code Agents", page_icon="DW", layout="wide", initial_sidebar_state="collapsed")
@@ -20,8 +20,9 @@ st.markdown("""
 <style>
   :root { --ink:#f2f5f9; --muted:#91a0b2; --line:#253244; --panel:#101925; --accent:#83e2c1; --blue:#8cb8ff; }
   .stApp {background: radial-gradient(ellipse at 13% -10%, #182b3c 0, #0b1119 46%, #090e14 100%); color:var(--ink);}
-  .block-container {max-width:1220px; padding:2.3rem 2rem 4rem;}
+  .block-container {max-width:1320px; padding:2.2rem clamp(1rem,3vw,2.5rem) 4rem;}
   [data-testid="stHeader"] {background:transparent;}
+  [data-testid="stToolbar"] {right:1rem;}
   .brand {display:flex; align-items:center; gap:11px; color:#c6d4e2; font-size:.76rem; font-weight:700; letter-spacing:.19em; text-transform:uppercase;}
   .brand-mark {display:grid; place-items:center; width:30px; height:30px; border:1px solid #4d6d78; border-radius:9px; color:var(--accent); font-size:.67rem; letter-spacing:0;}
   .hero {display:grid; grid-template-columns:1fr auto; align-items:end; gap:24px; padding:1.8rem 0 1.7rem;}
@@ -29,25 +30,30 @@ st.markdown("""
   .hero h1 {font-size:clamp(2.4rem,5vw,4.15rem); line-height:1.02; letter-spacing:-.055em; font-weight:650; margin:0; color:#f4f7fb;}
   .hero p {color:#9baabc; font-size:1rem; line-height:1.65; max-width:640px; margin:.8rem 0 0;}
   .hero-tag {border:1px solid #304254; border-radius:999px; padding:.55rem .85rem; color:#bfd0df; font-size:.75rem; white-space:nowrap; margin-bottom:.35rem;}
-  div[data-testid="stVerticalBlockBorderWrapper"] {background:rgba(16,25,37,.82); border-color:#283647; border-radius:16px;}
+  div[data-testid="stVerticalBlockBorderWrapper"] {background:linear-gradient(145deg,rgba(17,27,40,.94),rgba(12,19,28,.92)); border-color:#283647; border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.12);}
   .section-label {color:#9cabbd; font-size:.72rem; letter-spacing:.13em; font-weight:700; text-transform:uppercase; margin:0 0 .85rem;}
   .repo-name {font-size:1.17rem; font-weight:650; color:#f1f5f9; margin:0;}
   .repo-meta {font-size:.83rem; color:#8d9caf; margin:.28rem 0 0;}
-  .agent-card {border:1px solid #2a394b; background:linear-gradient(145deg,rgba(20,32,46,.96),rgba(14,22,32,.93)); border-radius:16px; padding:1.2rem 1.25rem 1rem; margin-bottom:1rem; min-height:118px;}
+  .agent-card {border:1px solid #2a394b; background:linear-gradient(145deg,rgba(20,32,46,.96),rgba(14,22,32,.93)); border-radius:16px; padding:1.2rem 1.25rem 1rem; margin-bottom:1rem; min-height:118px; box-shadow:0 14px 36px rgba(0,0,0,.12);}
   .agent-kicker {color:var(--accent); font-size:.7rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase;}
   .agent-title {color:#f4f6fa; font-size:1.25rem; font-weight:650; margin:.4rem 0 .3rem;}
   .agent-copy {color:#98a8ba; font-size:.88rem; line-height:1.5; margin:0;}
   .stButton > button[kind="primary"] {background:#8de3c2; color:#10221f; border:0; font-weight:700; border-radius:9px; min-height:2.8rem;}
   .stButton > button[kind="primary"]:hover {background:#b1f0d9; color:#10221f; border:0;}
-  .stButton > button {border-radius:9px;}
+  .stButton > button {border-radius:9px; border-color:#344456; transition:transform .15s ease, border-color .15s ease;}
+  .stButton > button:hover {border-color:#83e2c1; transform:translateY(-1px);}
   .stTextInput input, .stTextArea textarea {background:#0b121b; border-color:#2d3b4d; border-radius:9px;}
-  [data-testid="stMetric"] {background:#0f1823; border:1px solid #263547; padding:.8rem 1rem; border-radius:12px;}
+  [data-testid="stMetric"] {background:linear-gradient(145deg,#111c29,#0c141e); border:1px solid #263547; padding:.8rem 1rem; border-radius:12px;}
   [data-testid="stMetricLabel"] {color:#91a1b4;}
   [data-testid="stMetricValue"] {color:#e9eff6; font-size:1.4rem;}
   .stTabs [data-baseweb="tab-list"] {gap:.45rem; border-bottom:1px solid #29384a;}
   .stTabs [data-baseweb="tab"] {color:#9eacbd; border-radius:8px 8px 0 0; padding:.65rem 1rem;}
   .stTabs [aria-selected="true"] {color:#dff8ed; border-bottom:2px solid #83e2c1;}
   .stAlert {border-radius:10px;}
+  [data-testid="stExpander"] {border:1px solid #29384a; border-radius:11px; background:rgba(13,21,31,.72);}
+  [data-testid="stCode"] {border:1px solid #253448; border-radius:10px;}
+  div[data-testid="stMarkdownContainer"] p {line-height:1.55;}
+  @media (max-width:760px) {.hero {grid-template-columns:1fr; align-items:start; padding:1.2rem 0;} .hero-tag {width:max-content; margin-top:.25rem;} .brand {letter-spacing:.1em;}}
   footer {visibility:hidden;}
 </style>
 <div class="brand"><span class="brand-mark">DW</span><span>Dual Weilding · Engineering Studio</span></div>
@@ -82,8 +88,25 @@ with st.container(border=True):
 
 repo = st.session_state.get("github_repo")
 if repo:
-    st.markdown(f'<div class="repo-name">{repo["owner"]} / {repo["repo"]}</div><div class="repo-meta">{repo["branch_name"] or "default branch"} &nbsp;·&nbsp; {repo["commit"]} &nbsp;·&nbsp; {"local changes present" if repo["dirty"] else "working tree clean"}</div>', unsafe_allow_html=True)
-    st.link_button("Open on GitHub", repo["url"])
+    with st.container(border=True):
+        repo_col, repo_action = st.columns([5, 1], vertical_alignment="center")
+        with repo_col:
+            st.markdown(f'<div class="repo-name">{repo["owner"]} / {repo["repo"]}</div><div class="repo-meta">{repo["branch_name"] or "default branch"} &nbsp;·&nbsp; {repo["commit"]} &nbsp;·&nbsp; {"local changes present" if repo["dirty"] else "working tree clean"}</div>', unsafe_allow_html=True)
+        with repo_action:
+            st.link_button("Open on GitHub", repo["url"], use_container_width=True)
+    try:
+        changed_paths, checkout_patch = get_local_checkout_changes(repo["workspace"])
+        repo["dirty"] = bool(changed_paths)
+        repo["change_count"] = len(changed_paths)
+        if checkout_patch:
+            with st.container(border=True):
+                st.markdown(f'<p class="section-label">Local checkout · {len(changed_paths)} changed file(s)</p>', unsafe_allow_html=True)
+                st.caption("These edits stay in the local clone until you apply the patch or push them yourself.")
+                st.download_button("Download current patch", checkout_patch, file_name="github-repo-changes.patch", mime="text/x-diff", key="checkout_patch")
+                with st.expander("Review local checkout diff"):
+                    st.code(checkout_patch[:40000], language="diff")
+    except GitHubRepoError as exc:
+        st.caption(f"Could not inspect local changes: {exc}")
 else:
     st.info("Connect a repository to enable the agents and harness.")
 
@@ -102,6 +125,29 @@ st.markdown('<p class="section-label" style="margin-top:2rem">02 &nbsp; Choose a
 build_tab, debug_tab, checks_tab = st.tabs(["Build · Forge", "Debug · Sentinel", "Quality · Harness"])
 
 
+def render_check_report(report: dict) -> None:
+    checks = report.get("checks", [])
+    counts = {status: sum(check.get("status") == status for check in checks) for status in ("passed", "failed", "skipped", "warning")}
+    total_columns = st.columns(4)
+    total_columns[0].metric("Checks", len(checks))
+    total_columns[1].metric("Passed", counts["passed"])
+    total_columns[2].metric("Failed", counts["failed"])
+    total_columns[3].metric("Skipped", counts["skipped"] + counts["warning"])
+    mode_label = report.get("mode", "read-only audit").replace("quick", "quick scan").replace("full", "full suite")
+    st.caption(f"{mode_label.title()} · {report.get('root', '')}")
+    ordered = sorted(checks, key=lambda check: {"failed": 0, "warning": 1, "skipped": 2, "passed": 3}.get(check.get("status"), 4))
+    for check in ordered:
+        with st.container(border=True):
+            status_col, name_col, duration_col = st.columns([.8, 5, 1], vertical_alignment="center")
+            status_col.markdown(f"**{check['status'].upper()}**")
+            name_col.markdown(f"**{check['name']}**")
+            duration_col.caption(f"{check.get('duration_seconds', 0):.2f}s")
+            st.caption(check["summary"])
+            if check.get("details"):
+                with st.expander("View output"):
+                    st.code(check["details"][-6000:], language="text")
+
+
 def render_report(mode: str) -> None:
     result = st.session_state.get(f"{mode}_result")
     if not result:
@@ -114,7 +160,11 @@ def render_report(mode: str) -> None:
     elif mode == "debugger":
         st.info("Read-only audit complete. Sentinel did not modify repository files.")
     elif result["passed"]:
-        st.success("Harness checks passed.")
+        skipped = sum(check["status"] == "skipped" for report in result["iterations"][-1:] for check in report["checks"])
+        if skipped:
+            st.warning(f"No harness failures. {skipped} check(s) were skipped; review their reasons below.")
+        else:
+            st.success("Harness checks passed.")
     else:
         st.error("Harness checks need attention. Review the output before using this change.")
     changes = result.get("changes", [])
@@ -129,11 +179,8 @@ def render_report(mode: str) -> None:
     with st.expander(report_title, expanded=not result["passed"]):
         for pass_no, report in enumerate(result["iterations"], 1):
             pass_title = "Audit scan" if mode == "debugger" else f"Implementation pass {pass_no}"
-            st.markdown(f"**{pass_title}** · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
-            for check in report["checks"]:
-                st.markdown(f"`{check['status'].upper()}` &nbsp; **{check['name']}** — {check['summary']}", unsafe_allow_html=True)
-                if check.get("details"):
-                    st.code(check["details"][-5000:], language="text")
+            st.markdown(f"#### {pass_title} · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
+            render_check_report(report)
     with st.expander("Agent activity"):
         st.code("\n".join(st.session_state.get(f"{mode}_events", [])) or "No tool activity recorded.", language="text")
 
@@ -183,8 +230,11 @@ with checks_tab:
     st.markdown('<div class="agent-card"><div class="agent-kicker">Quality gate · local checks</div><div class="agent-title">Production Harness</div><p class="agent-copy">Run the checks discoverable from this repository and inspect exact failures before shipping.</p></div>', unsafe_allow_html=True)
     check_level = st.radio("Check level", ["Quick scan", "Full suite"], horizontal=True, key="check_level",
                            help="Quick scan checks source syntax and skips project tests. Full suite runs all discovered tests.")
-    st.caption("Quick scan catches syntax and encoding errors without running the entire project test suite.")
     run_full_suite = check_level == "Full suite"
+    if run_full_suite:
+        st.caption("Full suite runs available automated test commands. If the repository has no real tests configured, the report will say so.")
+    else:
+        st.caption("Quick scan checks source syntax and configuration without running automated tests.")
     button_text = "Run full suite" if run_full_suite else "Run quick scan"
     if st.button(button_text, type="primary", use_container_width=True, disabled=not repo):
         try:
@@ -199,14 +249,16 @@ with checks_tab:
     report = st.session_state.get("standalone_report")
     if report:
         st.divider()
+        mode_label = "Full suite" if report.get("mode") == "full" else "Quick scan"
         if report["passed"]:
-            st.success("All discovered checks passed.")
+            skipped = sum(check["status"] == "skipped" for check in report["checks"])
+            if skipped:
+                st.warning(f"{mode_label}: no check failures. {skipped} check(s) were skipped; see the report for why.")
+            else:
+                st.success(f"{mode_label}: all discovered checks passed.")
         else:
             st.error("Some checks failed. Review the details below.")
-        for check in report["checks"]:
-            st.markdown(f"**{check['status'].upper()} · {check['name']}** — {check['summary']} &nbsp; `{check['duration_seconds']:.1f}s`", unsafe_allow_html=True)
-            if check.get("details"):
-                st.code(check["details"], language="text")
+        render_check_report(report)
         report_text = report["root"] + "\n\n" + "\n".join(f"{check['status'].upper()} {check['name']}: {check['summary']}\n{check.get('details', '')}" for check in report["checks"])
         st.download_button("Download report", report_text, file_name="harness-report.txt", key="download_harness_report")
 

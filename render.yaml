@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: dual-weilding-ai-agents
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.headless true --server.address 0.0.0.0 --server.port $PORT
+    healthCheckPath: /_stcore/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: GROQ_API_KEYY
+        sync: false
