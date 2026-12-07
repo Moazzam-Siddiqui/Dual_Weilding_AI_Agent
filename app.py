@@ -271,47 +271,52 @@ def render_commit_action() -> None:
     already_committed = commit_result.get("status") in {"pushed", "local_only"}
     token_ready = bool(get_github_token())
     blocked_reason = result.get("commit_block_reason", "")
-    can_commit = bool(repo and changes and result.get("passed") and not result.get("error")
-                      and token_ready and result.get("commit_paths") and not blocked_reason and not already_committed)
-
+    blockers = []
+    if not token_ready:
+        blockers.append("Add GITHUB_TOKEN with repository Contents: write access")
+    if blocked_reason:
+        blockers.append(blocked_reason)
+    if not changes:
+        blockers.append("Run Forge to create changes")
+    if result and (not result.get("passed") or result.get("error")):
+        blockers.append("Forge must pass its checks")
+    if changes and not result.get("commit_paths"):
+        blockers.append("No verified Forge file paths are available")
     with st.container(border=True):
         st.markdown("**Commit changes**")
         clicked = st.button("Commit verified changes to GitHub", key="builder_commit", type="primary",
-                            use_container_width=True, disabled=not can_commit)
+                            use_container_width=True, disabled=not repo or already_committed)
         if clicked:
-            try:
-                with st.spinner("Creating commit and pushing to the connected branch…"):
-                    commit_result = commit_forge_changes(
-                        repo["workspace"], repo, result["commit_paths"],
-                        result.get("commit_task", "Implement requested changes"), get_github_token(),
-                    )
-                result["commit_result"] = commit_result
-                events = st.session_state.get("builder_events", [])
-                events.append("GitHub commit: " + commit_result["message"])
-                st.session_state["builder_events"] = events
-                if commit_result.get("commit"):
-                    repo["commit"] = commit_result["commit"][:7]
-                    repo["base_commit"] = commit_result["commit"]
-                    dirty_paths, _ = get_local_checkout_changes(repo["workspace"])
-                    repo["dirty"] = bool(dirty_paths)
-                    repo["change_count"] = len(dirty_paths)
-                    st.session_state["github_repo"] = repo
-            except GitHubRepoError as exc:
-                result["commit_result"] = {"status": "failed", "message": str(exc)}
+            if blockers:
+                result["commit_result"] = {"status": "skipped", "message": "Not committed. " + "; ".join(blockers) + "."}
+            else:
+                try:
+                    with st.spinner("Creating commit and pushing to the connected branch…"):
+                        commit_result = commit_forge_changes(
+                            repo["workspace"], repo, result["commit_paths"],
+                            result.get("commit_task", "Implement requested changes"), get_github_token(),
+                        )
+                    result["commit_result"] = commit_result
+                    events = st.session_state.get("builder_events", [])
+                    events.append("GitHub commit: " + commit_result["message"])
+                    st.session_state["builder_events"] = events
+                    if commit_result.get("commit"):
+                        repo["commit"] = commit_result["commit"][:7]
+                        repo["base_commit"] = commit_result["commit"]
+                        dirty_paths, _ = get_local_checkout_changes(repo["workspace"])
+                        repo["dirty"] = bool(dirty_paths)
+                        repo["change_count"] = len(dirty_paths)
+                        st.session_state["github_repo"] = repo
+                except GitHubRepoError as exc:
+                    result["commit_result"] = {"status": "failed", "message": str(exc)}
             st.session_state["builder_result"] = result
 
         if not repo:
             st.caption("Connect a repository first.")
-        elif not token_ready:
-            st.caption("Add `GITHUB_TOKEN` with repository Contents: write access to enable this button.")
-        elif blocked_reason:
-            st.caption(blocked_reason)
-        elif not changes:
-            st.caption("Run Forge to create a change before committing.")
-        elif not result.get("passed") or result.get("error"):
-            st.caption("Forge must pass its checks before these changes can be committed.")
         elif already_committed:
             st.caption("This change already has a local commit or has been pushed.")
+        elif blockers:
+            st.caption("Clicking will only show what is missing; it will not push until ready. " + "; ".join(blockers) + ".")
 
 
 def render_agent(mode: str, kicker: str, title: str, description: str, placeholder: str) -> None:
