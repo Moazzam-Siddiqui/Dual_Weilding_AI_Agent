@@ -154,6 +154,10 @@ class AgentLoopTests(unittest.TestCase):
             self.assertFalse(function["parameters"]["additionalProperties"])
             self.assertEqual(set(function["parameters"]["required"]), set(function["parameters"]["properties"]))
 
+    def test_config_only_changes_use_quick_harness_and_code_changes_use_full_suite(self):
+        self.assertFalse(agent_module._needs_full_suite(["render.yaml", "README.md"]))
+        self.assertTrue(agent_module._needs_full_suite(["src/app.py"]))
+
     def test_agent_tool_loop_writes_file_runs_harness_and_returns_diff(self):
         class FakeGroq:
             def __init__(self, api_key):

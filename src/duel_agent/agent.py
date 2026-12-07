@@ -49,7 +49,7 @@ def _strict_tool(name: str, description: str, properties: dict, required: list[s
 
 
 TOOL_DEFINITIONS = [
-    _strict_tool("report_plan", "State a concise 2-5 step plan before inspecting or changing the repository.",
+    _strict_tool("report_plan", "State a concise 2-5 step plan before inspecting or changing the repository. The response also includes a short repository file index.",
                  {"plan": {"type": "string"}}, ["plan"]),
     _strict_tool("list_files", "List source files in the selected repository, relative paths only.",
                  {"limit": {"type": ["integer", "null"], "description": "Maximum results, at most 250; null uses the default."}}, ["limit"]),
@@ -63,9 +63,27 @@ TOOL_DEFINITIONS = [
 ]
 
 SYSTEMS = {
-    "builder": "You are Forge, the implementation agent. The user wants code changed. First call report_plan with a concise 2-5 step plan, then inspect relevant files, implement the request, and add/update tests where practical. For broad tasks, work in small verifiable steps. Check the initial working-tree changes before editing and preserve unrelated work. You may edit repository files with write_file. Call one tool at a time with valid JSON. The application runs the harness after each pass and feeds failures back for repair. Never claim checks passed unless the harness confirms it. Do not edit secrets or generated files. Summarize the change, verification, and remaining risks.",
-    "debugger": "You are Sentinel, a READ-ONLY bug investigator. First call report_plan with the audit steps. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
+    "builder": "You are Forge, the implementation agent. The user wants code changed. First call report_plan with a concise 2-5 step plan. Its response includes a file index; use that instead of a separate list_files call unless you need more paths. Inspect only the relevant files, implement the request, and add/update tests where practical. For broad tasks, work in small verifiable steps. Check the initial working-tree changes before editing and preserve unrelated work. You may edit repository files with write_file. Call one tool at a time with valid JSON. The application runs an appropriate harness after each pass and feeds failures back for repair. Never claim checks passed unless the harness confirms it. Do not edit secrets or generated files. Summarize the change, verification, and remaining risks.",
+    "debugger": "You are Sentinel, a READ-ONLY bug investigator. First call report_plan with the audit steps. Its response includes a file index; use that instead of a separate list_files call unless you need more paths. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
 }
+
+FULL_SUITE_SUFFIXES = {
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".go", ".rs",
+    ".java", ".kt", ".kts", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".fs",
+    ".vb", ".php", ".rb", ".swift", ".sh", ".bash", ".html", ".htm", ".css", ".scss",
+    ".sass", ".vue", ".svelte",
+}
+FULL_SUITE_FILENAMES = {
+    "package.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt",
+    "cargo.toml", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts",
+    "pytest.ini", "tox.ini", "noxfile.py",
+}
+
+
+def _needs_full_suite(paths: list[str]) -> bool:
+    """Run the slower project test commands when source or test configuration changed."""
+    return any(Path(path).suffix.lower() in FULL_SUITE_SUFFIXES or Path(path).name.lower() in FULL_SUITE_FILENAMES
+               or Path(path).name.lower().startswith("requirements-") for path in paths)
 
 
 def get_api_key() -> str | None:
@@ -268,7 +286,15 @@ class RepositoryTools:
                 plan = plan[:1_000]
                 self.plan_reported = True
                 self.on_event(f"Plan: {plan}")
-                return "Plan recorded. Follow these steps, checking actual files and outputs as you go."
+                files = []
+                for path in _iter_repo_files(self.root):
+                    if _is_sensitive(path):
+                        continue
+                    files.append(path.relative_to(self.root).as_posix())
+                    if len(files) >= 80:
+                        break
+                inventory = "\n".join(files) or "No repository files found."
+                return "Plan recorded. Use this index to open only relevant files; call list_files if the needed path is missing.\n\nRepository file index (first 80):\n" + inventory
             if not self.plan_reported:
                 return "Before using repository tools, call report_plan with a concise 2-5 step plan."
             if self.read_only and name == "write_file":
@@ -456,13 +482,15 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 final_text = "The agent finished without returning a usable summary. Review the activity, diff, and harness report before continuing."
                 agent_error = "The model returned an empty final summary."
 
-        emit("Read-only syntax scan" if read_only else "Quick syntax scan")
-        quick_report = _run_harness_safely(root, full=False)
-        if quick_report.passed and not read_only:
+        verification_paths = list(tools.originals) + tools.initial_changes
+        full_suite = not read_only and _needs_full_suite(verification_paths)
+        if read_only:
+            emit("Read-only syntax scan")
+        elif full_suite:
             emit("Running full test suite")
-            report = _run_harness_safely(root, full=True)
         else:
-            report = quick_report
+            emit("Quick syntax scan for config and documentation changes")
+        report = _run_harness_safely(root, full=full_suite)
         iteration_results.append(report.to_dict())
         if any(check.name == "Harness execution" for check in report.checks):
             agent_error = "Harness execution failed before verification could finish. Review the harness output and any edits before continuing."

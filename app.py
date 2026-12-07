@@ -70,7 +70,7 @@ with st.container(border=True):
             github_url = st.text_input("GitHub repository URL", key="github_url", placeholder="https://github.com/owner/repository", label_visibility="collapsed")
         with c_button:
             connect_clicked = st.form_submit_button("Connect repo", type="primary", use_container_width=True)
-    st.caption("Public GitHub repositories are cloned into a local workspace. Forge can push a verified commit when `GITHUB_TOKEN` is configured.")
+    st.caption("Public GitHub repositories are cloned into a local workspace. Forge offers a commit button after checks pass; pushing requires `GITHUB_TOKEN` and your click.")
     if connect_clicked:
         if not github_url.strip():
             st.error("Paste a GitHub repository link first.")
@@ -101,7 +101,7 @@ if repo:
         if checkout_patch:
             with st.container(border=True):
                 st.markdown(f'<p class="section-label">Local checkout · {len(changed_paths)} changed file(s)</p>', unsafe_allow_html=True)
-                st.caption("Uncommitted edits stay in the local clone. Forge can push only its verified file changes when automatic commits are enabled.")
+                st.caption("Uncommitted edits stay in the local clone. Forge's commit button publishes only its verified file changes after you click it.")
                 st.download_button("Download current patch", checkout_patch, file_name="github-repo-changes.patch", mime="text/x-diff", key="checkout_patch")
                 with st.expander("Review local checkout diff"):
                     st.code(checkout_patch[:40000], language="diff")
@@ -146,8 +146,6 @@ def humanize_agent_event(event: str) -> str:
         return "Running the repository's configured tests"
     if event.startswith("Harness result:"):
         return event
-    if event.startswith("Committing verified Forge changes"):
-        return "Committing verified Forge changes to the connected branch"
     if event.startswith("GitHub commit:"):
         return event.removeprefix("GitHub commit: ").strip()
     if event.startswith("Feeding harness failures to Forge"):
@@ -221,6 +219,7 @@ def render_report(mode: str) -> None:
             st.success("Harness checks passed.")
     else:
         st.error("Harness checks need attention. Review the output before using this change.")
+    changes = result.get("changes", [])
     commit_result = result.get("commit_result")
     if commit_result:
         if commit_result.get("status") == "pushed":
@@ -231,8 +230,40 @@ def render_report(mode: str) -> None:
         elif commit_result.get("status") == "skipped":
             st.info(commit_result["message"])
         else:
-            st.error(commit_result.get("message", "The automatic commit failed."))
-    changes = result.get("changes", [])
+            st.error(commit_result.get("message", "The GitHub commit failed."))
+    if mode == "builder" and changes:
+        st.markdown("#### Commit to GitHub")
+        already_committed = commit_result and commit_result.get("status") in {"pushed", "local_only"}
+        token_ready = bool(get_github_token())
+        blocked_reason = result.get("commit_block_reason", "")
+        can_commit = bool(result.get("passed") and not result.get("error") and token_ready
+                          and result.get("commit_paths") and not blocked_reason and not already_committed)
+        if st.button("Commit verified changes to GitHub", key="builder_commit", type="primary", disabled=not can_commit):
+            try:
+                with st.spinner("Creating commit and pushing to the connected branch…"):
+                    result["commit_result"] = commit_forge_changes(
+                        repo["workspace"], repo, result["commit_paths"], result.get("commit_task", "Implement requested changes"), get_github_token()
+                    )
+                events.append("GitHub commit: " + result["commit_result"]["message"])
+                st.session_state["builder_result"] = result
+                refresh_url = repo["url"] + (f"/tree/{repo['branch']}" if repo.get("branch") else "")
+                try:
+                    st.session_state["github_repo"] = connect_github_repo(refresh_url)
+                except GitHubRepoError as exc:
+                    result["repo_refresh_error"] = str(exc)
+                st.session_state["builder_result"] = result
+            except GitHubRepoError as exc:
+                result["commit_result"] = {"status": "failed", "message": str(exc)}
+                st.session_state["builder_result"] = result
+            st.rerun()
+        if not token_ready:
+            st.caption("Add `GITHUB_TOKEN` with repository Contents: write access to enable this button.")
+        elif blocked_reason:
+            st.caption(blocked_reason)
+        elif not result.get("passed"):
+            st.caption("Forge must finish with a passing harness report before these changes can be committed.")
+        elif already_committed:
+            st.caption("This change already has a local commit or has been pushed.")
     if changes:
         patch_text = "\n\n".join(change["diff"] for change in changes)
         st.download_button("Download patch", patch_text, file_name="agent-changes.patch", mime="text/x-diff", key=f"{mode}_download")
@@ -266,12 +297,8 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
         if mode == "builder":
             with col_passes:
                 iterations = st.slider("Repair passes", 1, 4, 3, key=f"{mode}_iterations")
-            auto_commit = st.checkbox("Commit to GitHub after checks pass", value=True, key="forge_auto_commit")
-            if auto_commit and not get_github_token():
-                st.caption("Set `GITHUB_TOKEN` in `.env` or the hosting environment. It needs repository Contents: write access.")
         else:
             iterations = 1
-            auto_commit = False
             st.caption("Read-only: Sentinel cannot apply changes.")
     effective_task = task.strip() or "Perform a read-only bug and debug-readiness audit. Report prioritized findings with file and line evidence, impact, reproduction steps, and the required next debugging or fix action."
     disabled = not (repo and key_ready and (task.strip() or mode == "debugger"))
@@ -298,28 +325,11 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
                 except Exception:
                     run_status.update(label=f"{title} stopped with an error", state="error", expanded=True)
                     raise
-                if mode == "builder" and auto_commit:
-                    if not get_github_token():
-                        result["commit_result"] = {"status": "skipped", "message": "Not committed: configure GITHUB_TOKEN with Contents: write access. Forge's changes remain in the local checkout."}
-                    elif not result.get("passed"):
-                        result["commit_result"] = {"status": "skipped", "message": "Not committed because Forge did not finish with a passing harness report. Review the changes and checks below."}
-                    elif not result.get("changes"):
-                        result["commit_result"] = {"status": "skipped", "message": "Forge made no file changes to commit."}
-                    elif unrelated_before:
-                        result["commit_result"] = {"status": "skipped", "message": "Not committed because the checkout already contained unrelated local edits. They were preserved; review or clear them before running Forge again."}
-                    else:
-                        commit_paths = sorted((previous_paths & set(dirty_before)) | {change["path"] for change in result["changes"]})
-                        report_event("Committing verified Forge changes to GitHub")
-                        try:
-                            result["commit_result"] = commit_forge_changes(
-                                repo["workspace"], repo, commit_paths, effective_task, get_github_token()
-                            )
-                        except GitHubRepoError as exc:
-                            result["commit_result"] = {"status": "failed", "message": str(exc)}
-                    if result["commit_result"].get("status") == "pushed":
-                        report_event("GitHub commit: " + result["commit_result"]["message"])
-                    elif result["commit_result"].get("status") in {"failed", "local_only"}:
-                        report_event("GitHub commit: " + result["commit_result"]["message"])
+                if mode == "builder":
+                    result["commit_paths"] = sorted((previous_paths & set(dirty_before)) | {change["path"] for change in result.get("changes", [])})
+                    result["commit_task"] = effective_task
+                    if unrelated_before:
+                        result["commit_block_reason"] = "The commit button is disabled because the checkout contained unrelated local edits before this run. Those edits were preserved."
                 run_status.update(label=f"{title} finished", state="complete", expanded=False)
             st.session_state[f"{mode}_result"] = result
             st.session_state[f"{mode}_events"] = events
@@ -376,4 +386,4 @@ with checks_tab:
         report_text = report["root"] + "\n\n" + "\n".join(f"{check['status'].upper()} {check['name']}: {check['summary']}\n{check.get('details', '')}" for check in report["checks"])
         st.download_button("Download report", report_text, file_name="harness-report.txt", key="download_harness_report")
 
-st.markdown("<div style='height:2rem'></div><p style='color:#748397;font-size:.76rem'>Source is cloned locally. Agent changes are not pushed to GitHub automatically; review and apply the downloadable patch.</p>", unsafe_allow_html=True)
+st.markdown("<div style='height:2rem'></div><p style='color:#748397;font-size:.76rem'>Changes stay in the local checkout until you click Forge's GitHub commit button.</p>", unsafe_allow_html=True)
