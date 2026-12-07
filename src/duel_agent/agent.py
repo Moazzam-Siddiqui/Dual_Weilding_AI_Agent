@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import difflib
 from pathlib import Path
@@ -49,8 +50,6 @@ def _strict_tool(name: str, description: str, properties: dict, required: list[s
 
 
 TOOL_DEFINITIONS = [
-    _strict_tool("report_plan", "State a concise 2-5 step plan before inspecting or changing the repository. The response also includes a short repository file index.",
-                 {"plan": {"type": "string"}}, ["plan"]),
     _strict_tool("list_files", "List source files in the selected repository, relative paths only.",
                  {"limit": {"type": ["integer", "null"], "description": "Maximum results, at most 250; null uses the default."}}, ["limit"]),
     _strict_tool("read_file", "Read a UTF-8 text file or a line range in the repository. Use line ranges for large files.",
@@ -63,8 +62,8 @@ TOOL_DEFINITIONS = [
 ]
 
 SYSTEMS = {
-    "builder": "You are Forge, the implementation agent. The user wants code changed. First call report_plan with a concise 2-5 step plan. Its response includes a file index; use that instead of a separate list_files call unless you need more paths. Inspect only the relevant files, implement the request, and add/update tests where practical. For broad tasks, work in small verifiable steps. Check the initial working-tree changes before editing and preserve unrelated work. You may edit repository files with write_file. Call one tool at a time with valid JSON. The application runs an appropriate harness after each pass and feeds failures back for repair. Never claim checks passed unless the harness confirms it. Do not edit secrets or generated files. Summarize the change, verification, and remaining risks.",
-    "debugger": "You are Sentinel, a READ-ONLY bug investigator. First call report_plan with the audit steps. Its response includes a file index; use that instead of a separate list_files call unless you need more paths. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
+    "builder": "You are Forge, the implementation agent. The user wants code changed. A compact repository file index is included in the task message. Open the most relevant files directly; skip a separate list_files call when the index is sufficient. Implement the request and add/update tests where practical. For broad tasks, work in small verifiable steps. Preserve unrelated local changes. You may edit repository files with write_file. Call one tool at a time with valid JSON. The application runs an appropriate harness after each pass and feeds failures back for repair. Never claim checks passed unless the harness confirms it. Do not edit secrets or generated files. Summarize the change, verification, and remaining risks.",
+    "debugger": "You are Sentinel, a READ-ONLY bug investigator. A compact repository file index is included in the task message. Open relevant files directly and skip a separate list_files call when the index is sufficient. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
 }
 
 FULL_SUITE_SUFFIXES = {
@@ -84,6 +83,52 @@ def _needs_full_suite(paths: list[str]) -> bool:
     """Run the slower project test commands when source or test configuration changed."""
     return any(Path(path).suffix.lower() in FULL_SUITE_SUFFIXES or Path(path).name.lower() in FULL_SUITE_FILENAMES
                or Path(path).name.lower().startswith("requirements-") for path in paths)
+
+
+def _repository_index(root: Path, limit: int = 40) -> str:
+    files = []
+    for path in _iter_repo_files(root):
+        if _is_sensitive(path):
+            continue
+        files.append(path.relative_to(root).as_posix())
+        if len(files) >= limit:
+            break
+    return "\n".join(files) or "No repository files found."
+
+
+def _task_file_context(root: Path, task: str, limit: int = 6_000) -> str:
+    """Include small, explicitly named target files to avoid a separate read round trip."""
+    candidates = sorted(set(re.findall(
+        r"(?<![\w.-])(?:[\w.-]+/)*[\w.-]+\.(?:ya?ml|toml|json|ini|cfg|md|py|js|ts|html|css)",
+        task, flags=re.IGNORECASE,
+    )))
+    sections = []
+    remaining = limit
+    for candidate in candidates[:6]:
+        relative = candidate.lstrip("./")
+        path = (root / relative).resolve()
+        try:
+            path.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if _is_sensitive(path):
+            continue
+        if not path.is_file():
+            section = f"Requested file `{relative}` does not exist yet."
+        elif path.stat().st_size > MAX_FILE_BYTES:
+            section = f"Requested file `{relative}` exists but is too large for automatic context; read a relevant line range."
+        else:
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            if len(content) > remaining:
+                section = f"Requested file `{relative}` exists but was omitted to keep the model request small; read a relevant line range."
+            else:
+                section = f"Existing file `{relative}`:\n```\n{content}\n```"
+                remaining -= len(content)
+        sections.append(section)
+    return "\n\n".join(sections) or "No exact task-named files were found."
 
 
 def get_api_key() -> str | None:
@@ -222,13 +267,10 @@ def _run_harness_safely(root: Path, *, full: bool) -> HarnessReport:
 
 
 class RepositoryTools:
-    def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *,
-                 read_only: bool = False, require_plan: bool = False):
+    def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *, read_only: bool = False):
         self.root = Path(root).expanduser().resolve()
         self.on_event = on_event or (lambda _message: None)
         self.read_only = read_only
-        self.require_plan = require_plan
-        self.plan_reported = not require_plan
         self.initial_changes = self._initial_git_changes()
         self.originals: dict[str, str | None] = {}
 
@@ -279,24 +321,6 @@ class RepositoryTools:
 
     def dispatch(self, name: str, arguments: dict) -> str:
         try:
-            if name == "report_plan":
-                plan = str(arguments["plan"]).strip()
-                if not plan:
-                    return "Plan rejected: provide at least one concrete step."
-                plan = plan[:1_000]
-                self.plan_reported = True
-                self.on_event(f"Plan: {plan}")
-                files = []
-                for path in _iter_repo_files(self.root):
-                    if _is_sensitive(path):
-                        continue
-                    files.append(path.relative_to(self.root).as_posix())
-                    if len(files) >= 80:
-                        break
-                inventory = "\n".join(files) or "No repository files found."
-                return "Plan recorded. Use this index to open only relevant files; call list_files if the needed path is missing.\n\nRepository file index (first 80):\n" + inventory
-            if not self.plan_reported:
-                return "Before using repository tools, call report_plan with a concise 2-5 step plan."
             if self.read_only and name == "write_file":
                 return "Denied: Sentinel is read-only and cannot modify repository files."
             if name == "list_files":
@@ -402,16 +426,21 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         raise ValueError("Choose an existing repository folder.")
     emit = on_event or (lambda _message: None)
     read_only = mode == "debugger"
-    tools = RepositoryTools(root, emit, read_only=read_only, require_plan=True)
+    tools = RepositoryTools(root, emit, read_only=read_only)
     client = Groq(api_key=key)
     # Groq's GPT-OSS guidance favors putting instructions in a user message, not a system role.
     existing_changes = "\n".join(tools.initial_changes[:40])[:2_000] or "None detected"
-    dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInitial local changes: {existing_changes}\nInspect before changing files. Use repository-relative paths."}]
+    index = _repository_index(root)
+    task_context = _task_file_context(root, task)
+    dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInitial local changes: {existing_changes}\nRepository file index (first 40):\n{index}\n\nTask-named file context:\n{task_context}\n\nIf target-file contents are provided, use them without an extra read. If the task names a new standalone configuration file, create it directly without exploring unrelated source. Inspect before changing existing files. Use repository-relative paths."}]
     tool_definitions = [tool for tool in TOOL_DEFINITIONS if not (read_only and tool["function"]["name"] == "write_file")]
     iteration_results = []
     final_text = ""
     agent_error = ""
     iteration_limit = 1 if read_only else max(1, min(max_iterations, 4))
+    workflow = ("Map relevant files, inspect runtime and deployment behavior, confirm evidence, then report prioritized debug actions."
+                if read_only else "Inspect relevant files, make the requested focused change, run appropriate checks, and show the diff for review.")
+    emit(f"Workflow: {workflow}")
 
     for iteration in range(1, iteration_limit + 1):
         final_text = ""
@@ -440,14 +469,6 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 break
             dialogue.append(assistant_message)
             if not message.tool_calls:
-                if not tools.plan_reported:
-                    calls += 1
-                    dialogue.append({"role": "user", "content": "Before your final response, call report_plan with a concise 2-5 step plan. No repository inspection has been allowed yet."})
-                    if calls >= tool_call_limit:
-                        agent_error = "The agent did not provide its required plan; no repository tools were run."
-                        final_text = agent_error
-                        break
-                    continue
                 final_text = message.content or final_text
                 break
             for call in message.tool_calls:

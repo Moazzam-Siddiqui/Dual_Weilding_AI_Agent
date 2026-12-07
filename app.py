@@ -137,8 +137,8 @@ build_tab, debug_tab, checks_tab = st.tabs(["Build · Forge", "Debug · Sentinel
 
 
 def humanize_agent_event(event: str) -> str:
-    if event.startswith("Plan:"):
-        return "Plan: " + event[5:].strip()
+    if event.startswith("Workflow:"):
+        return "Workflow: " + event[9:].strip()
     if event.startswith("Tool: list_files"):
         return "Mapping the repository structure"
     if event.startswith("Tool: read_file"):
@@ -198,10 +198,10 @@ def render_report(mode: str) -> None:
     st.divider()
     st.markdown("#### Sentinel findings" if mode == "debugger" else "#### Forge implementation")
     events = st.session_state.get(f"{mode}_events", [])
-    plan = next((event[5:].strip() for event in events if event.startswith("Plan:")), "")
-    if plan:
-        st.markdown("**Agent plan**")
-        st.write(plan)
+    workflow = next((event[9:].strip() for event in events if event.startswith("Workflow:")), "")
+    if workflow:
+        st.markdown("**Run workflow**")
+        st.write(workflow)
     st.markdown(result["summary"] or "The agent completed its tool loop.")
     latest_report = result.get("iterations", [])[-1] if result.get("iterations") else {"checks": []}
     checks = latest_report.get("checks", [])
@@ -242,39 +242,6 @@ def render_report(mode: str) -> None:
             st.info(commit_result["message"])
         else:
             st.error(commit_result.get("message", "The GitHub commit failed."))
-    if mode == "builder" and changes:
-        st.markdown("#### Commit to GitHub")
-        already_committed = commit_result and commit_result.get("status") in {"pushed", "local_only"}
-        token_ready = bool(get_github_token())
-        blocked_reason = result.get("commit_block_reason", "")
-        can_commit = bool(result.get("passed") and not result.get("error") and token_ready
-                          and result.get("commit_paths") and not blocked_reason and not already_committed)
-        if st.button("Commit verified changes to GitHub", key="builder_commit", type="primary", disabled=not can_commit):
-            try:
-                with st.spinner("Creating commit and pushing to the connected branch…"):
-                    result["commit_result"] = commit_forge_changes(
-                        repo["workspace"], repo, result["commit_paths"], result.get("commit_task", "Implement requested changes"), get_github_token()
-                    )
-                events.append("GitHub commit: " + result["commit_result"]["message"])
-                st.session_state["builder_result"] = result
-                refresh_url = repo["url"] + (f"/tree/{repo['branch']}" if repo.get("branch") else "")
-                try:
-                    st.session_state["github_repo"] = connect_github_repo(refresh_url)
-                except GitHubRepoError as exc:
-                    result["repo_refresh_error"] = str(exc)
-                st.session_state["builder_result"] = result
-            except GitHubRepoError as exc:
-                result["commit_result"] = {"status": "failed", "message": str(exc)}
-                st.session_state["builder_result"] = result
-            st.rerun()
-        if not token_ready:
-            st.caption("Add `GITHUB_TOKEN` with repository Contents: write access to enable this button.")
-        elif blocked_reason:
-            st.caption(blocked_reason)
-        elif not result.get("passed"):
-            st.caption("Forge must finish with a passing harness report before these changes can be committed.")
-        elif already_committed:
-            st.caption("This change already has a local commit or has been pushed.")
     if changes:
         patch_text = "\n\n".join(change["diff"] for change in changes)
         st.download_button("Download patch", patch_text, file_name="agent-changes.patch", mime="text/x-diff", key=f"{mode}_download")
@@ -294,6 +261,57 @@ def render_report(mode: str) -> None:
                 st.markdown(f"- {humanize_agent_event(event)}")
         else:
             st.caption("No tool activity recorded.")
+
+
+def render_commit_action() -> None:
+    """Keep the user-triggered commit action visible directly below Forge controls."""
+    result = st.session_state.get("builder_result") or {}
+    changes = result.get("changes", [])
+    commit_result = result.get("commit_result") or {}
+    already_committed = commit_result.get("status") in {"pushed", "local_only"}
+    token_ready = bool(get_github_token())
+    blocked_reason = result.get("commit_block_reason", "")
+    can_commit = bool(repo and changes and result.get("passed") and not result.get("error")
+                      and token_ready and result.get("commit_paths") and not blocked_reason and not already_committed)
+
+    with st.container(border=True):
+        st.markdown("**Commit changes**")
+        clicked = st.button("Commit verified changes to GitHub", key="builder_commit", type="primary",
+                            use_container_width=True, disabled=not can_commit)
+        if clicked:
+            try:
+                with st.spinner("Creating commit and pushing to the connected branch…"):
+                    commit_result = commit_forge_changes(
+                        repo["workspace"], repo, result["commit_paths"],
+                        result.get("commit_task", "Implement requested changes"), get_github_token(),
+                    )
+                result["commit_result"] = commit_result
+                events = st.session_state.get("builder_events", [])
+                events.append("GitHub commit: " + commit_result["message"])
+                st.session_state["builder_events"] = events
+                if commit_result.get("commit"):
+                    repo["commit"] = commit_result["commit"][:7]
+                    repo["base_commit"] = commit_result["commit"]
+                    dirty_paths, _ = get_local_checkout_changes(repo["workspace"])
+                    repo["dirty"] = bool(dirty_paths)
+                    repo["change_count"] = len(dirty_paths)
+                    st.session_state["github_repo"] = repo
+            except GitHubRepoError as exc:
+                result["commit_result"] = {"status": "failed", "message": str(exc)}
+            st.session_state["builder_result"] = result
+
+        if not repo:
+            st.caption("Connect a repository first.")
+        elif not token_ready:
+            st.caption("Add `GITHUB_TOKEN` with repository Contents: write access to enable this button.")
+        elif blocked_reason:
+            st.caption(blocked_reason)
+        elif not changes:
+            st.caption("Run Forge to create a change before committing.")
+        elif not result.get("passed") or result.get("error"):
+            st.caption("Forge must pass its checks before these changes can be committed.")
+        elif already_committed:
+            st.caption("This change already has a local commit or has been pushed.")
 
 
 def render_agent(mode: str, kicker: str, title: str, description: str, placeholder: str) -> None:
@@ -344,9 +362,10 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
                 run_status.update(label=f"{title} finished", state="complete", expanded=False)
             st.session_state[f"{mode}_result"] = result
             st.session_state[f"{mode}_events"] = events
-            refresh_url = repo["url"] + (f"/tree/{repo['branch']}" if repo.get("branch") else "")
-            refreshed = connect_github_repo(refresh_url)
-            st.session_state["github_repo"] = refreshed
+            dirty_paths, _ = get_local_checkout_changes(repo["workspace"])
+            repo["dirty"] = bool(dirty_paths)
+            repo["change_count"] = len(dirty_paths)
+            st.session_state["github_repo"] = repo
         except Exception as exc:
             st.session_state[f"{mode}_events"] = events
             st.error(f"Agent stopped: {exc}")
@@ -354,6 +373,8 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
         st.caption("Connect a GitHub repository before starting this agent.")
     elif not key_ready:
         st.caption("Add your Groq key to `.env` to start this agent.")
+    if mode == "builder":
+        render_commit_action()
     render_report(mode)
 
 

@@ -158,6 +158,37 @@ class AgentLoopTests(unittest.TestCase):
         self.assertFalse(agent_module._needs_full_suite(["render.yaml", "README.md"]))
         self.assertTrue(agent_module._needs_full_suite(["src/app.py"]))
 
+    def test_new_render_yaml_uses_target_context_without_read_round_trip(self):
+        class FakeGroq:
+            instances = []
+
+            def __init__(self, api_key):
+                self.instances.append(self)
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+                self.calls = 0
+
+            def create(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    prompt = kwargs["messages"][0]["content"]
+                    if "Requested file `render.yaml` does not exist yet." not in prompt:
+                        raise AssertionError("Forge should know the named target is new before its first tool call")
+                    call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="write_file", arguments=json.dumps({
+                        "path": "render.yaml",
+                        "content": "services:\n  - type: web\n    name: demo\n    env: python\n    buildCommand: pip install -r requirements.txt\n    startCommand: uvicorn app:app\n",
+                        "reason": "Add the requested Render service configuration",
+                    })))
+                    message = SimpleNamespace(content=None, tool_calls=[call])
+                else:
+                    message = SimpleNamespace(content="Added and checked render.yaml.", tool_calls=None)
+                return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"GROQ_API_KEYY": "test-only-key"}), patch.object(agent_module, "Groq", FakeGroq):
+            result = agent_module.run_agent("builder", "Create a simple render.yaml for the web app", temp, max_iterations=1)
+            self.assertEqual(FakeGroq.instances[-1].calls, 2)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["changes"][0]["path"], "render.yaml")
+
     def test_agent_tool_loop_writes_file_runs_harness_and_returns_diff(self):
         class FakeGroq:
             def __init__(self, api_key):
@@ -167,7 +198,7 @@ class AgentLoopTests(unittest.TestCase):
             def create(self, **_kwargs):
                 self.calls += 1
                 if self.calls == 1:
-                    call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect, implement, and verify."})))
+                    call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="read_file", arguments=json.dumps({"path": "app.py", "start_line": None, "max_lines": 120})))
                     message = SimpleNamespace(content=None, tool_calls=[call])
                 elif self.calls == 2:
                     call = SimpleNamespace(id="call-2", function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "app.py", "content": "answer = 42\n", "reason": "fixture"})))
@@ -194,10 +225,6 @@ class AgentLoopTests(unittest.TestCase):
                     self.assert_single_tool(kwargs)
                 if len(self.models) < 3:
                     raise RuntimeError("400 output_parse_failed")
-                if len(self.models) == 3:
-                    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect repository files and report the result."})))
-                    message = SimpleNamespace(content=None, tool_calls=[call])
-                    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
                 message = SimpleNamespace(content="Repository reviewed.", tool_calls=None)
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -223,9 +250,6 @@ class AgentLoopTests(unittest.TestCase):
                     raise AssertionError("Sentinel must not receive the write tool")
                 if "read-only" not in kwargs["messages"][0]["content"].casefold():
                     raise AssertionError("Sentinel's audit instructions must be explicit")
-                if not any(message.get("role") == "tool" and "Plan recorded" in message.get("content", "") for message in kwargs["messages"]):
-                    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect core paths, verify evidence, and report findings."})))
-                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
                 message = SimpleNamespace(content="## High: error path is unhandled\nEvidence: app.py:12", tool_calls=None)
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -246,9 +270,7 @@ class AgentLoopTests(unittest.TestCase):
                 if "tools" not in kwargs:
                     message = SimpleNamespace(content="## Confirmed bug\\n- `app.js:12`: unhealthy state never recovers.", tool_calls=None)
                     return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-                name = "report_plan" if self.calls == 1 else "list_files"
-                args = {"plan": "Map the repository, inspect runtime paths, and report evidenced defects."} if self.calls == 1 else {"limit": 5}
-                call = SimpleNamespace(id=f"call-{self.calls}", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+                call = SimpleNamespace(id=f"call-{self.calls}", function=SimpleNamespace(name="list_files", arguments=json.dumps({"limit": 5})))
                 message = SimpleNamespace(content=None, tool_calls=[call])
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -267,9 +289,6 @@ class AgentLoopTests(unittest.TestCase):
             def create(self, **_kwargs):
                 self.calls += 1
                 if self.calls == 1:
-                    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect, edit the page, and verify it."})))
-                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
-                if self.calls == 2:
                     call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "index.html", "content": "<h1>Demo</h1>\n", "reason": "fixture"})))
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
                 raise RuntimeError("400 output_parse_failed")
