@@ -126,6 +126,8 @@ build_tab, debug_tab, checks_tab = st.tabs(["Build · Forge", "Debug · Sentinel
 
 
 def humanize_agent_event(event: str) -> str:
+    if event.startswith("Plan:"):
+        return "Plan: " + event[5:].strip()
     if event.startswith("Tool: list_files"):
         return "Mapping the repository structure"
     if event.startswith("Tool: read_file"):
@@ -142,6 +144,10 @@ def humanize_agent_event(event: str) -> str:
         return "Checking source syntax and project structure"
     if event.startswith("Running full test suite"):
         return "Running the repository's configured tests"
+    if event.startswith("Harness result:"):
+        return event
+    if event.startswith("Feeding harness failures to Forge"):
+        return "Sending failed checks to Forge for an automatic repair pass"
     if event.startswith("Preparing evidence-based audit summary"):
         return "Writing Sentinel's findings from collected evidence"
     if event.startswith("Preparing implementation summary"):
@@ -178,6 +184,11 @@ def render_report(mode: str) -> None:
         return
     st.divider()
     st.markdown("#### Sentinel findings" if mode == "debugger" else "#### Forge implementation")
+    events = st.session_state.get(f"{mode}_events", [])
+    plan = next((event[5:].strip() for event in events if event.startswith("Plan:")), "")
+    if plan:
+        st.markdown("**Agent plan**")
+        st.write(plan)
     st.markdown(result["summary"] or "The agent completed its tool loop.")
     latest_report = result.get("iterations", [])[-1] if result.get("iterations") else {"checks": []}
     checks = latest_report.get("checks", [])
@@ -221,7 +232,6 @@ def render_report(mode: str) -> None:
             st.markdown(f"#### {pass_title} · {'PASS' if report['passed'] else 'CHECKS FAILED'}")
             render_check_report(report)
     with st.expander("Work trace", expanded=True):
-        events = st.session_state.get(f"{mode}_events", [])
         if events:
             for event in events:
                 st.markdown(f"- {humanize_agent_event(event)}")

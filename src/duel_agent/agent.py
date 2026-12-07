@@ -11,7 +11,7 @@ from typing import Callable
 
 from groq import Groq
 
-from .harness import run_harness
+from .harness import Check, HarnessReport, SKIP_DIRS, run_harness
 
 MODEL_DEFAULT = "openai/gpt-oss-120b"
 FALLBACK_MODEL = "openai/gpt-oss-20b"
@@ -20,13 +20,23 @@ MAX_AUDIT_TOOL_CALLS = 7
 MAX_FILE_BYTES = 160_000
 MAX_TOOL_RESULT_CHARS = 3_500
 MAX_DIALOGUE_CHARS = 6_000
-IGNORED = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+IGNORED = SKIP_DIRS | {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
 PROTECTED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}
 
 
 def _is_sensitive(path: Path) -> bool:
     name = path.name.lower()
     return name.startswith(".env") or name in PROTECTED_NAMES or name in {"secrets.json", "credentials.json"} or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
+
+
+def _iter_repo_files(root: Path):
+    """Walk source files without traversing generated and dependency trees."""
+    for current, directories, filenames in os.walk(root):
+        directories[:] = sorted(name for name in directories if name.lower() not in IGNORED)
+        for filename in sorted(filenames):
+            path = Path(current) / filename
+            if not path.is_symlink():
+                yield path
 
 def _strict_tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
     return {"type": "function", "function": {"name": name, "description": description,
@@ -35,6 +45,8 @@ def _strict_tool(name: str, description: str, properties: dict, required: list[s
 
 
 TOOL_DEFINITIONS = [
+    _strict_tool("report_plan", "State a concise 2-5 step plan before inspecting or changing the repository.",
+                 {"plan": {"type": "string"}}, ["plan"]),
     _strict_tool("list_files", "List source files in the selected repository, relative paths only.",
                  {"limit": {"type": ["integer", "null"], "description": "Maximum results, at most 250; null uses the default."}}, ["limit"]),
     _strict_tool("read_file", "Read a UTF-8 text file or a line range in the repository. Use line ranges for large files.",
@@ -47,8 +59,8 @@ TOOL_DEFINITIONS = [
 ]
 
 SYSTEMS = {
-    "builder": "You are Forge, the implementation agent. The user wants code changed. Inspect the relevant repository files, implement the requested change, and add or update tests where practical. For broad tasks, split the work into small, testable steps. You may create or edit repository files with the write_file tool. Call one tool at a time and use valid JSON matching its schema. The application automatically checks your changes after each pass. Never claim checks passed unless the harness output confirms it. Do not edit secrets or generated files. Summarize changes and any remaining risks.",
-    "debugger": "You are Sentinel, a READ-ONLY bug investigator. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
+    "builder": "You are Forge, the implementation agent. The user wants code changed. First call report_plan with a concise 2-5 step plan, then inspect relevant files, implement the request, and add/update tests where practical. For broad tasks, work in small verifiable steps. Check the initial working-tree changes before editing and preserve unrelated work. You may edit repository files with write_file. Call one tool at a time with valid JSON. The application runs the harness after each pass and feeds failures back for repair. Never claim checks passed unless the harness confirms it. Do not edit secrets or generated files. Summarize the change, verification, and remaining risks.",
+    "debugger": "You are Sentinel, a READ-ONLY bug investigator. First call report_plan with the audit steps. Never change, create, delete, or write files. Analyze program behavior and deployment logic, not just lint or test status. Do not repeat the harness summary; it is shown separately. Read project documentation before labeling behavior a defect. Only report a bug when repository evidence shows a reachable behavior violates a documented requirement or produces an objectively broken result. Do not label optional hardening, style preferences, or caller-specific expectations (such as JSON response format) as bugs without a repository contract. Separate confirmed bugs from unverified risks; keep unverified risks to at most two. For every finding include exact file:line evidence, trigger/reproduction, impact, and next debug/fix action. If none are confirmed, say so. Never invent evidence or claim tests ran. Avoid rereading files. Inspect README, core logic, and relevant deployment files, then stop within the read-call budget and report concisely.",
 }
 
 
@@ -165,11 +177,66 @@ def _create_summary(client: Groq, model: str, dialogue: list[dict]) -> str:
     raise RuntimeError(f"Could not generate the final agent summary: {last_error}")
 
 
+def _error_detail(exc: Exception) -> str:
+    """Return a bounded error message without echoing the configured API key."""
+    detail = str(exc).strip() or type(exc).__name__
+    key = get_api_key()
+    if key:
+        detail = detail.replace(key, "[redacted]")
+    return f"{type(exc).__name__}: {detail[:500]}"
+
+
+def _run_harness_safely(root: Path, *, full: bool) -> HarnessReport:
+    """Keep infrastructure or harness exceptions in the run report."""
+    try:
+        return run_harness(root, full=full)
+    except Exception as exc:
+        report = HarnessReport(str(root), mode="full" if full else "quick")
+        report.checks.append(Check(
+            "Harness execution", "failed", "The harness stopped unexpectedly; verification is incomplete.",
+            _error_detail(exc),
+        ))
+        return report
+
+
 class RepositoryTools:
-    def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *, read_only: bool = False):
+    def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *,
+                 read_only: bool = False, require_plan: bool = False):
         self.root = Path(root).expanduser().resolve()
         self.on_event = on_event or (lambda _message: None)
         self.read_only = read_only
+        self.require_plan = require_plan
+        self.plan_reported = not require_plan
+        self.initial_changes = self._initial_git_changes()
+        self.originals: dict[str, str | None] = {}
+
+    def _initial_git_changes(self) -> list[str]:
+        try:
+            result = subprocess.run(["git", "status", "--short", "--untracked-files=all"], cwd=self.root,
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if result.returncode != 0:
+            return []
+        paths = []
+        for line in result.stdout.splitlines():
+            relative = line[3:].strip() if len(line) > 3 else ""
+            if relative and not _is_sensitive(Path(relative)):
+                paths.append(relative)
+        return paths
+
+    def changes(self) -> list[dict[str, str]]:
+        """Build a diff only for files Forge wrote during this run."""
+        before = {path: content for path, content in self.originals.items() if content is not None}
+        after: dict[str, str] = {}
+        for relative in self.originals:
+            path = self.root / relative
+            try:
+                if path.is_file():
+                    after[relative] = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+        return _changes(before, after)
 
     def _path(self, value: str) -> Path:
         path = (self.root / value).resolve()
@@ -184,24 +251,38 @@ class RepositoryTools:
                 raise ValueError("Symlink paths are not allowed for agent file operations.")
         if path == self.root:
             raise ValueError("A file path is required.")
-        if any(part in IGNORED for part in Path(value).parts):
+        if any(part.lower() in IGNORED for part in Path(value).parts):
             raise ValueError("Agent file operations are disabled in generated or version-control folders.")
         return path
 
     def dispatch(self, name: str, arguments: dict) -> str:
         try:
+            if name == "report_plan":
+                plan = str(arguments["plan"]).strip()
+                if not plan:
+                    return "Plan rejected: provide at least one concrete step."
+                plan = plan[:1_000]
+                self.plan_reported = True
+                self.on_event(f"Plan: {plan}")
+                return "Plan recorded. Follow these steps, checking actual files and outputs as you go."
+            if not self.plan_reported:
+                return "Before using repository tools, call report_plan with a concise 2-5 step plan."
             if self.read_only and name == "write_file":
                 return "Denied: Sentinel is read-only and cannot modify repository files."
             if name == "list_files":
                 limit = max(1, min(int(arguments.get("limit") or 150), 250))
                 files = []
-                for path in self.root.rglob("*"):
-                    if path.is_file() and not _is_sensitive(path) and not any(part in IGNORED for part in path.relative_to(self.root).parts):
+                for path in _iter_repo_files(self.root):
+                    if not _is_sensitive(path):
                         files.append(path.relative_to(self.root).as_posix())
                         if len(files) >= limit:
                             break
                 self.on_event(f"Listed repository files ({len(files)} shown)")
-                return "\n".join(files) or "No files found."
+                result = "\n".join(files) or "No files found."
+                if self.initial_changes:
+                    result = ("Existing local changes were present before this run; preserve unrelated edits:\n" +
+                              "\n".join(self.initial_changes[:60]) + "\n\n" + result)
+                return result
             if name == "read_file":
                 path = self._path(arguments["path"])
                 if _is_sensitive(path):
@@ -221,10 +302,12 @@ class RepositoryTools:
                 needle = str(arguments["query"])
                 limit = max(1, min(int(arguments.get("limit") or 80), 150))
                 hits = []
-                for path in self.root.rglob("*"):
-                    if not path.is_file() or _is_sensitive(path) or any(part in IGNORED for part in path.relative_to(self.root).parts) or path.stat().st_size > MAX_FILE_BYTES:
+                for path in _iter_repo_files(self.root):
+                    if _is_sensitive(path):
                         continue
                     try:
+                        if path.stat().st_size > MAX_FILE_BYTES:
+                            continue
                         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                             if needle.casefold() in line.casefold():
                                 hits.append(f"{path.relative_to(self.root).as_posix()}:{number}: {line[:400]}")
@@ -245,29 +328,24 @@ class RepositoryTools:
                     return "Write rejected: credential and key files are protected."
                 if ".env" in path.name and path.name != ".env.example":
                     return "Write rejected: environment secret files are protected."
+                relative = path.relative_to(self.root).as_posix()
+                if relative not in self.originals:
+                    if path.exists():
+                        if path.stat().st_size > MAX_FILE_BYTES:
+                            return f"Write rejected: existing file is larger than {MAX_FILE_BYTES} bytes."
+                        try:
+                            self.originals[relative] = path.read_text(encoding="utf-8")
+                        except UnicodeError:
+                            return "Write rejected: existing file is not UTF-8 text."
+                    else:
+                        self.originals[relative] = None
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8", newline="\n")
-                relative = path.relative_to(self.root).as_posix()
                 self.on_event(f"Wrote {relative}: {arguments['reason']}")
                 return f"Updated {relative}."
             return f"Unknown tool: {name}"
         except (KeyError, TypeError, ValueError, OSError) as exc:
             return f"Tool error: {exc}"
-
-
-def _snapshot(root: Path) -> dict[str, str]:
-    """Capture editable text files to produce diffs including newly created files."""
-    result = {}
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if not path.is_file() or _is_sensitive(path) or any(part in IGNORED for part in relative.parts):
-            continue
-        try:
-            if path.stat().st_size <= MAX_FILE_BYTES:
-                result[relative.as_posix()] = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-    return result
 
 
 def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, str]]:
@@ -296,11 +374,11 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         raise ValueError("Choose an existing repository folder.")
     emit = on_event or (lambda _message: None)
     read_only = mode == "debugger"
-    tools = RepositoryTools(root, emit, read_only=read_only)
-    before = _snapshot(root)
+    tools = RepositoryTools(root, emit, read_only=read_only, require_plan=True)
     client = Groq(api_key=key)
     # Groq's GPT-OSS guidance favors putting instructions in a user message, not a system role.
-    dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInspect before changing files. Use repository-relative paths."}]
+    existing_changes = "\n".join(tools.initial_changes[:40])[:2_000] or "None detected"
+    dialogue = [{"role": "user", "content": f"{SYSTEMS[mode]}\n\nRepository root: {root}\nTask: {task}\nInitial local changes: {existing_changes}\nInspect before changing files. Use repository-relative paths."}]
     tool_definitions = [tool for tool in TOOL_DEFINITIONS if not (read_only and tool["function"]["name"] == "write_file")]
     iteration_results = []
     final_text = ""
@@ -308,10 +386,10 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     iteration_limit = 1 if read_only else max(1, min(max_iterations, 4))
 
     for iteration in range(1, iteration_limit + 1):
+        final_text = ""
         emit("Sentinel audit (read-only)" if read_only else f"Forge implementation pass {iteration} of {iteration_limit}")
         calls = 0
         tool_call_limit = MAX_AUDIT_TOOL_CALLS if read_only else MAX_TOOL_CALLS_PER_PASS
-        budget_reached = False
         while calls < tool_call_limit:
             try:
                 response = _create_completion(client, model, dialogue, tool_definitions, emit)
@@ -319,62 +397,92 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 agent_error = str(exc)
                 final_text = agent_error
                 break
-            message = response.choices[0].message
-            assistant_message = {"role": "assistant", "content": message.content or ""}
-            if message.tool_calls:
-                assistant_message["tool_calls"] = [{"id": call.id, "type": "function", "function": {"name": call.function.name, "arguments": call.function.arguments}} for call in message.tool_calls]
+            except Exception as exc:
+                agent_error = f"Agent request failed: {_error_detail(exc)}"
+                final_text = "The model request failed. Any edits already made are shown below; review them before continuing."
+                break
+            try:
+                message = response.choices[0].message
+                assistant_message = {"role": "assistant", "content": message.content or ""}
+                if message.tool_calls:
+                    assistant_message["tool_calls"] = [{"id": call.id, "type": "function", "function": {"name": call.function.name, "arguments": call.function.arguments}} for call in message.tool_calls]
+            except (AttributeError, IndexError, TypeError) as exc:
+                agent_error = f"Groq returned an invalid agent response: {_error_detail(exc)}"
+                final_text = "The model returned an invalid response. Any edits already made are shown below for review."
+                break
             dialogue.append(assistant_message)
             if not message.tool_calls:
+                if not tools.plan_reported:
+                    calls += 1
+                    dialogue.append({"role": "user", "content": "Before your final response, call report_plan with a concise 2-5 step plan. No repository inspection has been allowed yet."})
+                    if calls >= tool_call_limit:
+                        agent_error = "The agent did not provide its required plan; no repository tools were run."
+                        final_text = agent_error
+                        break
+                    continue
                 final_text = message.content or final_text
                 break
             for call in message.tool_calls:
                 calls += 1
                 try:
                     args = json.loads(call.function.arguments or "{}")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
                     args = {}
-                emit(f"Tool: {call.function.name}")
-                result = tools.dispatch(call.function.name, args)
+                try:
+                    emit(f"Tool: {call.function.name}")
+                    result = tools.dispatch(call.function.name, args)
+                except Exception as exc:
+                    agent_error = f"Repository tool failed: {_error_detail(exc)}"
+                    result = "The repository tool stopped unexpectedly. Review any edits already made."
                 dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:MAX_TOOL_RESULT_CHARS]})
+                if agent_error:
+                    break
+            if agent_error:
+                break
             if calls >= tool_call_limit:
                 dialogue.append({"role": "user", "content": "The read/write tool-call budget for this pass is exhausted. Do not call more tools. Summarize what you accomplished using only the evidence already collected. For an audit, list confirmed findings and clearly labeled unverified risks; do not repeat harness status."})
-                budget_reached = True
                 break
 
-        if not final_text and (budget_reached or read_only):
+        if not final_text and not agent_error:
             emit("Preparing evidence-based audit summary" if read_only else "Preparing implementation summary")
             try:
                 final_text = _create_summary(client, model, dialogue)
             except Exception as exc:
-                final_text = "The tool-call limit was reached, but the final summary request failed. Review the activity and harness report for the evidence collected."
-                agent_error = str(exc)
+                final_text = "The final summary request failed. Review the activity, diff, and harness report for the work completed."
+                agent_error = f"Final summary failed: {_error_detail(exc)}"
+            if not final_text.strip() and not agent_error:
+                final_text = "The agent finished without returning a usable summary. Review the activity, diff, and harness report before continuing."
+                agent_error = "The model returned an empty final summary."
 
         emit("Read-only syntax scan" if read_only else "Quick syntax scan")
-        quick_report = run_harness(root, full=False)
+        quick_report = _run_harness_safely(root, full=False)
         if quick_report.passed and not read_only:
             emit("Running full test suite")
-            report = run_harness(root, full=True)
+            report = _run_harness_safely(root, full=True)
         else:
             report = quick_report
         iteration_results.append(report.to_dict())
+        if any(check.name == "Harness execution" for check in report.checks):
+            agent_error = "Harness execution failed before verification could finish. Review the harness output and any edits before continuing."
+        emit(f"Harness result: {'passed' if report.passed else 'found failures'} ({len(report.checks)} checks)")
         if agent_error:
             break
         if read_only:
             break
         if report.passed:
-            if iteration < max_iterations:
-                # Successful check means the bounded repair loop can stop early.
-                break
-        elif iteration < max_iterations:
+            break
+        elif iteration < iteration_limit:
             fail_context = report.to_markdown()
+            emit("Feeding harness failures to Forge for a repair pass")
             dialogue.append({"role": "user", "content": f"The harness found failures. Inspect the exact output, fix root causes without weakening checks, then stop so the harness can run again.\n\n{fail_context}"})
         else:
             final_text += "\n\nThe harness still reports failures after the repair limit. Review the report below before merging."
 
-    changes = _changes(before, _snapshot(root))
+    changes = tools.changes()
     if agent_error and changes:
         paths = ", ".join(change["path"] for change in changes)
-        agent_error = "Groq could not parse a later tool call. Earlier edits were applied; review the diff because the task may be incomplete."
-        final_text = f"Partial work: successful tool calls changed {paths}. A later model step failed, so these edits may not complete the request. Review them before applying."
+        original_error = agent_error
+        agent_error = f"Earlier edits were applied. {original_error}"
+        final_text = f"Partial work: successful tool calls changed {paths}. A later agent or verification step failed: {original_error} Review these edits because the task may be incomplete."
     return {"summary": final_text, "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]), "error": agent_error, "changes": changes}
 

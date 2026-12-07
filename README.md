@@ -56,6 +56,10 @@ Paste a public repository link into the app, for example `https://github.com/own
 
 The agent loop is bounded (maximum four passes, ten tool calls per pass) and keeps recent repository context within a small request budget for Groq's on-demand TPM limits. Large files are read in line ranges; earlier tool history is compacted automatically. Tool calls are local to the selected workspace; the agent cannot execute arbitrary shell commands. Harness commands are discovered from project manifests and should be reviewed before running on untrusted repositories.
 
+Forge and Sentinel now record a short plan before repository inspection. Forge then inspects relevant files, makes the requested edits, runs a quick scan and the full discovered test suite, and feeds failures into bounded repair passes. The UI streams the plan, file activity, verification results, and repair steps. If a model or harness call fails after an edit, Forge still returns the touched-file diff and marks the result incomplete. Diff tracking records only files Forge writes, so it does not need to snapshot the entire checkout. Repository listing and search skip common dependency and build directories. Sentinel follows the same planned workflow but remains read-only.
+
+The human handoff is still review and delivery: changes remain in the local checkout and are offered as a diff/patch; the app does not push commits or open pull requests. Project-specific services, secrets, package installation, and deployment checks also remain configured by the repository owner. This avoids silently publishing generated code or running unconfigured setup commands.
+
 ## Configuration
 
 - `GROQ_API_KEYY` preferred for this project; `GROQ_API_KEY` is also accepted.
