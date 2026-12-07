@@ -3,7 +3,7 @@
 A practical coding workbench with two Groq-powered agents and a lightweight production-code harness. Paste a public GitHub repository URL in the app to clone it into an isolated local workspace.
 
 - **Forge (Build Agent):** implements a feature or routine coding request in the selected repository, then checks the change.
-- **Sentinel (Bug Auditor):** read-only review that reports prioritized bugs with file/line evidence, impact, repro steps, and the next debugging or fix action. Sentinel cannot write files.
+- **Sentinel (Bug Auditor):** read-only review that reports prioritized bugs with file/line evidence, root cause, repro steps, a recommended fix, and tests to verify it. Sentinel cannot write files.
 - **Production Harness:** discovers project checks, checks Python syntax, runs available tests, and returns readable failure output.
 
 Both agents use Groq tool calling to inspect repository files. Only Forge receives the file-writing tool. After each Forge pass, the harness runs and its failures are sent back for up to four bounded passes. Sentinel runs a read-only syntax scan and reports findings without running project tests or changing files. File operations are confined to the selected repository, credential files are protected, and the app never installs project dependencies. After checks pass, Forge offers a commit button; a remote commit happens only when you click it.

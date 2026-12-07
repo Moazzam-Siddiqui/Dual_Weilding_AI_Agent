@@ -321,9 +321,19 @@ def render_commit_action() -> None:
 
 def render_agent(mode: str, kicker: str, title: str, description: str, placeholder: str) -> None:
     st.markdown(f'<div class="agent-card"><div class="agent-kicker">{kicker}</div><div class="agent-title">{title}</div><p class="agent-copy">{description}</p></div>', unsafe_allow_html=True)
-    task_label = "Build request" if mode == "builder" else "Optional audit focus"
-    task = st.text_area(task_label, key=f"{mode}_task", height=115, placeholder=placeholder,
-                        disabled=not repo, help="Forge edits code. Sentinel only reads the repository and reports prioritized findings.")
+    if mode == "debugger":
+        with st.container(border=True):
+            st.markdown("#### Sentinel prompt")
+            st.caption("Describe the bug or behavior you want investigated. Sentinel returns a fix plan; Forge can apply it afterward.")
+            task = st.text_area(
+                "What should Sentinel investigate?", key="debugger_task", height=115,
+                placeholder="Example: The API returns 500 when DATABASE_URL is missing. Find the root cause, give steps to reproduce it, recommend the smallest safe fix, and say which tests should verify it.",
+                disabled=not repo,
+            )
+            st.caption("Sentinel is read-only. Its report includes evidence, reproduction steps, a recommended fix, and verification steps.")
+    else:
+        task = st.text_area("Build request", key="builder_task", height=115, placeholder=placeholder,
+                            disabled=not repo, help="Forge edits code. Sentinel only reads the repository and reports prioritized findings.")
     with st.expander("Run controls"):
         col_model, col_passes = st.columns([3, 1])
         with col_model:
@@ -334,7 +344,7 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
         else:
             iterations = 1
             st.caption("Read-only: Sentinel cannot apply changes.")
-    effective_task = task.strip() or "Perform a read-only bug and debug-readiness audit. Report prioritized findings with file and line evidence, impact, reproduction steps, and the required next debugging or fix action."
+    effective_task = task.strip() or "Perform a read-only bug and debug-readiness audit. For each confirmed bug, report priority, exact file and line evidence, root cause, impact, steps to reproduce, the smallest safe fix, and tests or commands to verify the fix. Separate workarounds from permanent fixes."
     disabled = not (repo and key_ready and (task.strip() or mode == "debugger"))
     action_label = "Run Forge" if mode == "builder" else "Run Sentinel audit"
     if st.button(action_label, key=f"{mode}_run", type="primary", use_container_width=True, disabled=disabled):
