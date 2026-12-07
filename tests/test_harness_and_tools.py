@@ -163,7 +163,10 @@ class AgentLoopTests(unittest.TestCase):
             def create(self, **_kwargs):
                 self.calls += 1
                 if self.calls == 1:
-                    call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "app.py", "content": "answer = 42\n", "reason": "fixture"})))
+                    call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect, implement, and verify."})))
+                    message = SimpleNamespace(content=None, tool_calls=[call])
+                elif self.calls == 2:
+                    call = SimpleNamespace(id="call-2", function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "app.py", "content": "answer = 42\n", "reason": "fixture"})))
                     message = SimpleNamespace(content=None, tool_calls=[call])
                 else:
                     message = SimpleNamespace(content="Implemented the requested change.", tool_calls=None)
@@ -183,9 +186,14 @@ class AgentLoopTests(unittest.TestCase):
 
             def create(self, **kwargs):
                 self.models.append(kwargs["model"])
-                self.assert_single_tool(kwargs)
+                if "tools" in kwargs:
+                    self.assert_single_tool(kwargs)
                 if len(self.models) < 3:
                     raise RuntimeError("400 output_parse_failed")
+                if len(self.models) == 3:
+                    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect repository files and report the result."})))
+                    message = SimpleNamespace(content=None, tool_calls=[call])
+                    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
                 message = SimpleNamespace(content="Repository reviewed.", tool_calls=None)
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -211,6 +219,9 @@ class AgentLoopTests(unittest.TestCase):
                     raise AssertionError("Sentinel must not receive the write tool")
                 if "read-only" not in kwargs["messages"][0]["content"].casefold():
                     raise AssertionError("Sentinel's audit instructions must be explicit")
+                if not any(message.get("role") == "tool" and "Plan recorded" in message.get("content", "") for message in kwargs["messages"]):
+                    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect core paths, verify evidence, and report findings."})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
                 message = SimpleNamespace(content="## High: error path is unhandled\nEvidence: app.py:12", tool_calls=None)
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -231,7 +242,9 @@ class AgentLoopTests(unittest.TestCase):
                 if "tools" not in kwargs:
                     message = SimpleNamespace(content="## Confirmed bug\\n- `app.js:12`: unhealthy state never recovers.", tool_calls=None)
                     return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-                call = SimpleNamespace(id=f"call-{self.calls}", function=SimpleNamespace(name="list_files", arguments=json.dumps({"limit": 5})))
+                name = "report_plan" if self.calls == 1 else "list_files"
+                args = {"plan": "Map the repository, inspect runtime paths, and report evidenced defects."} if self.calls == 1 else {"limit": 5}
+                call = SimpleNamespace(id=f"call-{self.calls}", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
                 message = SimpleNamespace(content=None, tool_calls=[call])
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -250,6 +263,9 @@ class AgentLoopTests(unittest.TestCase):
             def create(self, **_kwargs):
                 self.calls += 1
                 if self.calls == 1:
+                    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="report_plan", arguments=json.dumps({"plan": "Inspect, edit the page, and verify it."})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
+                if self.calls == 2:
                     call = SimpleNamespace(id="call-1", function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "index.html", "content": "<h1>Demo</h1>\n", "reason": "fixture"})))
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
                 raise RuntimeError("400 output_parse_failed")
