@@ -6,7 +6,7 @@ A practical coding workbench with two Groq-powered agents and a lightweight prod
 - **Sentinel (Bug Auditor):** read-only review that reports prioritized bugs with file/line evidence, impact, repro steps, and the next debugging or fix action. Sentinel cannot write files.
 - **Production Harness:** discovers project checks, checks Python syntax, runs available tests, and returns readable failure output.
 
-Both agents use Groq tool calling to inspect repository files. Only Forge receives the file-writing tool. After each Forge pass, the harness runs and its failures are sent back for up to four bounded passes. Sentinel runs a read-only syntax scan and reports findings without running project tests or changing files. File operations are confined to the selected repository, credential files are protected, and the app never installs project dependencies. Review the displayed diff and report before committing.
+Both agents use Groq tool calling to inspect repository files. Only Forge receives the file-writing tool. After each Forge pass, the harness runs and its failures are sent back for up to four bounded passes. Sentinel runs a read-only syntax scan and reports findings without running project tests or changing files. File operations are confined to the selected repository, credential files are protected, and the app never installs project dependencies. Forge can automatically commit and push its changes after the harness passes.
 
 ## Run locally
 
@@ -19,7 +19,7 @@ python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Put your Groq key in `.env` as `GROQ_API_KEYY=...` (or use the conventional `GROQ_API_KEY`). `.env` is ignored by Git. Then start the workbench:
+Put your Groq key in `.env` as `GROQ_API_KEYY=...` (or use the conventional `GROQ_API_KEY`). To enable Forge's automatic commits, also set `GITHUB_TOKEN=...` using a [fine-grained token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) with **Contents: read and write** access to the repository. `GH_TOKEN` is also accepted. `.env` is ignored by Git. Then start the workbench:
 
 ```powershell
 streamlit run app.py
@@ -33,7 +33,7 @@ The root `render.yaml` is a Render Blueprint for the native Python runtime. It i
 
 1. Push the `main` branch to GitHub.
 2. In Render, create a new Blueprint from this repository and apply `render.yaml`.
-3. Add `GROQ_API_KEYY` as a secret when prompted (or set it in the service's Environment page). The key is not stored in Git.
+3. Add `GROQ_API_KEYY` and `GITHUB_TOKEN` as secrets when prompted (or set them in the service's Environment page). The keys are not stored in Git. The GitHub token needs repository Contents: read and write access for repositories you connect.
 
 Local runs continue to use `.env`; Render uses its environment variable. See [Render Blueprints](https://render.com/docs/blueprint-spec) and [Streamlit deployment guidance](https://render.com/articles/deploy-streamlit-gradio-localhost-to-live).
 
@@ -52,16 +52,18 @@ Run a fast scan locally with `python scripts/check_repo.py . --quick`; use `pyth
 
 ## GitHub repositories
 
-Paste a public repository link into the app, for example `https://github.com/owner/repository`. A link to a branch under `/tree/branch` selects that branch. The app clones the repo under the operating system's temporary directory and runs the harness or agents against that checkout. Private repositories and branch names containing slashes are not supported yet. Agent edits stay in the local clone; the app shows a diff and offers a patch download, but does not push changes or open a pull request.
+Paste a public repository link into the app, for example `https://github.com/owner/repository`. A link to a branch under `/tree/branch` selects that branch. The app clones the repo under the operating system's temporary directory and runs the harness or agents against that checkout. Private repositories and branch names containing slashes are not supported yet. When **Commit to GitHub after checks pass** is enabled, Forge commits only files it changed and pushes to the connected branch after a passing harness run. The push is non-forced; branch protection, missing write permission, or a remote update will stop it. A local commit is retained if GitHub rejects the push. Uncommitted unrelated changes prevent automatic committing and remain available in the patch download.
 
 The agent loop is bounded (maximum four passes, ten tool calls per pass) and keeps recent repository context within a small request budget for Groq's on-demand TPM limits. Large files are read in line ranges; earlier tool history is compacted automatically. Tool calls are local to the selected workspace; the agent cannot execute arbitrary shell commands. Harness commands are discovered from project manifests and should be reviewed before running on untrusted repositories.
 
 Forge and Sentinel now record a short plan before repository inspection. Forge then inspects relevant files, makes the requested edits, runs a quick scan and the full discovered test suite, and feeds failures into bounded repair passes. The UI streams the plan, file activity, verification results, and repair steps. If a model or harness call fails after an edit, Forge still returns the touched-file diff and marks the result incomplete. Diff tracking records only files Forge writes, so it does not need to snapshot the entire checkout. Repository listing and search skip common dependency and build directories. Sentinel follows the same planned workflow but remains read-only.
 
-The human handoff is still review and delivery: changes remain in the local checkout and are offered as a diff/patch; the app does not push commits or open pull requests. Project-specific services, secrets, package installation, and deployment checks also remain configured by the repository owner. This avoids silently publishing generated code or running unconfigured setup commands.
+Forge commits automatically after successful verification when enabled and when `GITHUB_TOKEN` is configured. Review the diff and commit result in the UI. Sentinel remains read-only. Project-specific services, secrets, package installation, and deployment checks remain configured by the repository owner; the app does not run unconfigured setup commands or open pull requests.
 
 ## Configuration
 
 - `GROQ_API_KEYY` preferred for this project; `GROQ_API_KEY` is also accepted.
+- `GITHUB_TOKEN` enables Forge's automatic Git commit/push; `GH_TOKEN` is also accepted.
 - Model can be selected in the UI. Default: `openai/gpt-oss-120b`.
 - The Groq key is sent to Groq to make agent requests. Workspace source snippets are included in model requests only when the agent reads them.
+- The GitHub token is used only for authenticated Git pushes and is not saved in the checkout or remote URL.

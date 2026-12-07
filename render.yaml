@@ -10,3 +10,5 @@ services:
     envVars:
       - key: GROQ_API_KEYY
         sync: false
+      - key: GITHUB_TOKEN
+        sync: false

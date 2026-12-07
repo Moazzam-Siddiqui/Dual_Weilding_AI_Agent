@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 load_dotenv(ROOT / ".env")
 
 from duel_agent.agent import MODEL_DEFAULT, get_api_key, run_agent  # noqa: E402
-from duel_agent.github import GitHubRepoError, connect_github_repo, get_local_checkout_changes  # noqa: E402
+from duel_agent.github import GitHubRepoError, commit_forge_changes, connect_github_repo, get_github_token, get_local_checkout_changes  # noqa: E402
 from duel_agent.harness import run_harness  # noqa: E402
 
 st.set_page_config(page_title="Dual Weilding | Code Agents", page_icon="DW", layout="wide", initial_sidebar_state="collapsed")
@@ -70,7 +70,7 @@ with st.container(border=True):
             github_url = st.text_input("GitHub repository URL", key="github_url", placeholder="https://github.com/owner/repository", label_visibility="collapsed")
         with c_button:
             connect_clicked = st.form_submit_button("Connect repo", type="primary", use_container_width=True)
-    st.caption("Public GitHub repositories are cloned into a local workspace. Agent edits stay in that checkout; download the patch to apply them upstream.")
+    st.caption("Public GitHub repositories are cloned into a local workspace. Forge can push a verified commit when `GITHUB_TOKEN` is configured.")
     if connect_clicked:
         if not github_url.strip():
             st.error("Paste a GitHub repository link first.")
@@ -101,7 +101,7 @@ if repo:
         if checkout_patch:
             with st.container(border=True):
                 st.markdown(f'<p class="section-label">Local checkout · {len(changed_paths)} changed file(s)</p>', unsafe_allow_html=True)
-                st.caption("These edits stay in the local clone until you apply the patch or push them yourself.")
+                st.caption("Uncommitted edits stay in the local clone. Forge can push only its verified file changes when automatic commits are enabled.")
                 st.download_button("Download current patch", checkout_patch, file_name="github-repo-changes.patch", mime="text/x-diff", key="checkout_patch")
                 with st.expander("Review local checkout diff"):
                     st.code(checkout_patch[:40000], language="diff")
@@ -146,6 +146,10 @@ def humanize_agent_event(event: str) -> str:
         return "Running the repository's configured tests"
     if event.startswith("Harness result:"):
         return event
+    if event.startswith("Committing verified Forge changes"):
+        return "Committing verified Forge changes to the connected branch"
+    if event.startswith("GitHub commit:"):
+        return event.removeprefix("GitHub commit: ").strip()
     if event.startswith("Feeding harness failures to Forge"):
         return "Sending failed checks to Forge for an automatic repair pass"
     if event.startswith("Preparing evidence-based audit summary"):
@@ -217,6 +221,17 @@ def render_report(mode: str) -> None:
             st.success("Harness checks passed.")
     else:
         st.error("Harness checks need attention. Review the output before using this change.")
+    commit_result = result.get("commit_result")
+    if commit_result:
+        if commit_result.get("status") == "pushed":
+            st.success(commit_result["message"])
+            st.link_button("Open commit on GitHub", commit_result["url"])
+        elif commit_result.get("status") == "local_only":
+            st.warning(commit_result["message"])
+        elif commit_result.get("status") == "skipped":
+            st.info(commit_result["message"])
+        else:
+            st.error(commit_result.get("message", "The automatic commit failed."))
     changes = result.get("changes", [])
     if changes:
         patch_text = "\n\n".join(change["diff"] for change in changes)
@@ -251,8 +266,12 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
         if mode == "builder":
             with col_passes:
                 iterations = st.slider("Repair passes", 1, 4, 3, key=f"{mode}_iterations")
+            auto_commit = st.checkbox("Commit to GitHub after checks pass", value=True, key="forge_auto_commit")
+            if auto_commit and not get_github_token():
+                st.caption("Set `GITHUB_TOKEN` in `.env` or the hosting environment. It needs repository Contents: write access.")
         else:
             iterations = 1
+            auto_commit = False
             st.caption("Read-only: Sentinel cannot apply changes.")
     effective_task = task.strip() or "Perform a read-only bug and debug-readiness audit. Report prioritized findings with file and line evidence, impact, reproduction steps, and the required next debugging or fix action."
     disabled = not (repo and key_ready and (task.strip() or mode == "debugger"))
@@ -260,6 +279,13 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
     if st.button(action_label, key=f"{mode}_run", type="primary", use_container_width=True, disabled=disabled):
         events: list[str] = []
         try:
+            previous_result = st.session_state.get("builder_result") if mode == "builder" else None
+            previous_paths = {change.get("path") for change in (previous_result or {}).get("changes", []) if change.get("path")}
+            previous_commit = (previous_result or {}).get("commit_result", {}).get("status")
+            if previous_commit in {"pushed", "local_only"}:
+                previous_paths.clear()
+            dirty_before, _ = get_local_checkout_changes(repo["workspace"])
+            unrelated_before = set(dirty_before) - previous_paths
             action = "Inspecting the repository" if mode == "builder" else "Reviewing code for bugs (read-only)"
             with st.status(f"{title}: {action}", expanded=True) as run_status:
                 def report_event(event: str) -> None:
@@ -272,10 +298,33 @@ def render_agent(mode: str, kicker: str, title: str, description: str, placehold
                 except Exception:
                     run_status.update(label=f"{title} stopped with an error", state="error", expanded=True)
                     raise
+                if mode == "builder" and auto_commit:
+                    if not get_github_token():
+                        result["commit_result"] = {"status": "skipped", "message": "Not committed: configure GITHUB_TOKEN with Contents: write access. Forge's changes remain in the local checkout."}
+                    elif not result.get("passed"):
+                        result["commit_result"] = {"status": "skipped", "message": "Not committed because Forge did not finish with a passing harness report. Review the changes and checks below."}
+                    elif not result.get("changes"):
+                        result["commit_result"] = {"status": "skipped", "message": "Forge made no file changes to commit."}
+                    elif unrelated_before:
+                        result["commit_result"] = {"status": "skipped", "message": "Not committed because the checkout already contained unrelated local edits. They were preserved; review or clear them before running Forge again."}
+                    else:
+                        commit_paths = sorted((previous_paths & set(dirty_before)) | {change["path"] for change in result["changes"]})
+                        report_event("Committing verified Forge changes to GitHub")
+                        try:
+                            result["commit_result"] = commit_forge_changes(
+                                repo["workspace"], repo, commit_paths, effective_task, get_github_token()
+                            )
+                        except GitHubRepoError as exc:
+                            result["commit_result"] = {"status": "failed", "message": str(exc)}
+                    if result["commit_result"].get("status") == "pushed":
+                        report_event("GitHub commit: " + result["commit_result"]["message"])
+                    elif result["commit_result"].get("status") in {"failed", "local_only"}:
+                        report_event("GitHub commit: " + result["commit_result"]["message"])
                 run_status.update(label=f"{title} finished", state="complete", expanded=False)
             st.session_state[f"{mode}_result"] = result
             st.session_state[f"{mode}_events"] = events
-            refreshed = connect_github_repo(repo["url"])
+            refresh_url = repo["url"] + (f"/tree/{repo['branch']}" if repo.get("branch") else "")
+            refreshed = connect_github_repo(refresh_url)
             st.session_state["github_repo"] = refreshed
         except Exception as exc:
             st.session_state[f"{mode}_events"] = events

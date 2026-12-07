@@ -21,12 +21,16 @@ MAX_FILE_BYTES = 160_000
 MAX_TOOL_RESULT_CHARS = 3_500
 MAX_DIALOGUE_CHARS = 6_000
 IGNORED = SKIP_DIRS | {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
-PROTECTED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}
+PROTECTED_NAMES = {".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc",
+                   ".dockerconfigjson", "credentials", "credentials.json", "secrets.json",
+                   "id_rsa", "id_ed25519", "terraform.tfstate", "terraform.tfstate.backup"}
+PROTECTED_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"}
 
 
 def _is_sensitive(path: Path) -> bool:
     name = path.name.lower()
-    return name.startswith(".env") or name in PROTECTED_NAMES or name in {"secrets.json", "credentials.json"} or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
+    return (name.startswith(".env") or name in PROTECTED_NAMES or name.startswith(("secrets.", "credentials."))
+            or path.suffix.lower() in PROTECTED_SUFFIXES)
 
 
 def _iter_repo_files(root: Path):
@@ -324,9 +328,7 @@ class RepositoryTools:
                 content = str(arguments["content"])
                 if len(content.encode("utf-8")) > MAX_FILE_BYTES:
                     return f"Write rejected: file is larger than {MAX_FILE_BYTES} bytes."
-                if path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"} or path.name in PROTECTED_NAMES:
-                    return "Write rejected: credential and key files are protected."
-                if ".env" in path.name and path.name != ".env.example":
+                if _is_sensitive(path) and path.name.lower() != ".env.example":
                     return "Write rejected: environment secret files are protected."
                 relative = path.relative_to(self.root).as_posix()
                 if relative not in self.originals:
