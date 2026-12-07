@@ -18,40 +18,51 @@ st.set_page_config(page_title="Dual Weilding | Code Agents", page_icon="DW", lay
 
 st.markdown("""
 <style>
-  :root { --ink:#f2f5f9; --muted:#91a0b2; --line:#253244; --panel:#101925; --accent:#83e2c1; --blue:#8cb8ff; }
-  .stApp {background: radial-gradient(ellipse at 13% -10%, #182b3c 0, #0b1119 46%, #090e14 100%); color:var(--ink);}
+  :root { --ink:#172b43; --muted:#52667c; --line:#d5dfe9; --panel:#ffffff; --accent:#08745f; --blue:#2858a8; }
+  .stApp {background:linear-gradient(180deg,#f8fafc 0%,#eef3f8 100%); color:var(--ink);}
   .block-container {max-width:1320px; padding:2.2rem clamp(1rem,3vw,2.5rem) 4rem;}
-  [data-testid="stHeader"] {background:transparent;}
+  [data-testid="stHeader"] {background:rgba(248,250,252,.92);}
   [data-testid="stToolbar"] {right:1rem;}
-  .brand {display:flex; align-items:center; gap:11px; color:#c6d4e2; font-size:.76rem; font-weight:700; letter-spacing:.19em; text-transform:uppercase;}
-  .brand-mark {display:grid; place-items:center; width:30px; height:30px; border:1px solid #4d6d78; border-radius:9px; color:var(--accent); font-size:.67rem; letter-spacing:0;}
+  .brand {display:flex; align-items:center; gap:11px; color:#344a62; font-size:.76rem; font-weight:700; letter-spacing:.19em; text-transform:uppercase;}
+  .brand-mark {display:grid; place-items:center; width:30px; height:30px; border:1px solid #8eaaa7; border-radius:9px; color:var(--accent); font-size:.67rem; letter-spacing:0; background:#fff;}
   .hero {display:grid; grid-template-columns:1fr auto; align-items:end; gap:24px; padding:1.8rem 0 1.7rem;}
-  .eyebrow {color:var(--accent); font-size:.72rem; font-weight:700; letter-spacing:.16em; text-transform:uppercase; margin:0 0 .7rem;}
-  .hero h1 {font-size:clamp(2.4rem,5vw,4.15rem); line-height:1.02; letter-spacing:-.055em; font-weight:650; margin:0; color:#f4f7fb;}
-  .hero p {color:#9baabc; font-size:1rem; line-height:1.65; max-width:640px; margin:.8rem 0 0;}
-  .hero-tag {border:1px solid #304254; border-radius:999px; padding:.55rem .85rem; color:#bfd0df; font-size:.75rem; white-space:nowrap; margin-bottom:.35rem;}
-  div[data-testid="stVerticalBlockBorderWrapper"] {background:linear-gradient(145deg,rgba(17,27,40,.94),rgba(12,19,28,.92)); border-color:#283647; border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.12);}
-  .section-label {color:#9cabbd; font-size:.72rem; letter-spacing:.13em; font-weight:700; text-transform:uppercase; margin:0 0 .85rem;}
-  .repo-name {font-size:1.17rem; font-weight:650; color:#f1f5f9; margin:0;}
-  .repo-meta {font-size:.83rem; color:#8d9caf; margin:.28rem 0 0;}
-  .agent-card {border:1px solid #2a394b; background:linear-gradient(145deg,rgba(20,32,46,.96),rgba(14,22,32,.93)); border-radius:16px; padding:1.2rem 1.25rem 1rem; margin-bottom:1rem; min-height:118px; box-shadow:0 14px 36px rgba(0,0,0,.12);}
-  .agent-kicker {color:var(--accent); font-size:.7rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase;}
-  .agent-title {color:#f4f6fa; font-size:1.25rem; font-weight:650; margin:.4rem 0 .3rem;}
-  .agent-copy {color:#98a8ba; font-size:.88rem; line-height:1.5; margin:0;}
-  .stButton > button[kind="primary"] {background:#8de3c2; color:#10221f; border:0; font-weight:700; border-radius:9px; min-height:2.8rem;}
-  .stButton > button[kind="primary"]:hover {background:#b1f0d9; color:#10221f; border:0;}
-  .stButton > button {border-radius:9px; border-color:#344456; transition:transform .15s ease, border-color .15s ease;}
-  .stButton > button:hover {border-color:#83e2c1; transform:translateY(-1px);}
-  .stTextInput input, .stTextArea textarea {background:#0b121b; border-color:#2d3b4d; border-radius:9px;}
-  [data-testid="stMetric"] {background:linear-gradient(145deg,#111c29,#0c141e); border:1px solid #263547; padding:.8rem 1rem; border-radius:12px;}
-  [data-testid="stMetricLabel"] {color:#91a1b4;}
-  [data-testid="stMetricValue"] {color:#e9eff6; font-size:1.4rem;}
-  .stTabs [data-baseweb="tab-list"] {gap:.45rem; border-bottom:1px solid #29384a;}
-  .stTabs [data-baseweb="tab"] {color:#9eacbd; border-radius:8px 8px 0 0; padding:.65rem 1rem;}
-  .stTabs [aria-selected="true"] {color:#dff8ed; border-bottom:2px solid #83e2c1;}
+  .eyebrow {color:#08745f; font-size:.72rem; font-weight:750; letter-spacing:.16em; text-transform:uppercase; margin:0 0 .7rem;}
+  .hero h1 {font-size:clamp(2.4rem,5vw,4.15rem); line-height:1.02; letter-spacing:-.055em; font-weight:700; margin:0; color:#14283f;}
+  .hero p {color:#4d6279; font-size:1rem; line-height:1.65; max-width:640px; margin:.8rem 0 0;}
+  .hero-tag {border:1px solid #c4d2df; background:#fff; border-radius:999px; padding:.55rem .85rem; color:#344a62; font-size:.75rem; white-space:nowrap; margin-bottom:.35rem;}
+  div[data-testid="stVerticalBlockBorderWrapper"] {background:linear-gradient(145deg,#fff,#f9fbfd); border-color:#d7e1ea; border-radius:16px; box-shadow:0 12px 32px rgba(31,52,73,.07);}
+  .section-label {color:#52667c; font-size:.72rem; letter-spacing:.13em; font-weight:750; text-transform:uppercase; margin:0 0 .85rem;}
+  .repo-name {font-size:1.17rem; font-weight:700; color:#172b43; margin:0;}
+  .repo-meta {font-size:.83rem; color:#52667c; margin:.28rem 0 0;}
+  .agent-card {border:1px solid #d5dfe9; background:linear-gradient(145deg,#fff,#f4f8fb); border-radius:16px; padding:1.2rem 1.25rem 1rem; margin-bottom:1rem; min-height:118px; box-shadow:0 14px 36px rgba(31,52,73,.07);}
+  .agent-kicker {color:#08745f; font-size:.7rem; font-weight:750; letter-spacing:.14em; text-transform:uppercase;}
+  .agent-title {color:#172b43; font-size:1.25rem; font-weight:700; margin:.4rem 0 .3rem;}
+  .agent-copy {color:#4d6279; font-size:.9rem; line-height:1.55; margin:0;}
+  .stApp, .stApp [data-testid="stMarkdownContainer"], .stApp [data-testid="stWidgetLabel"], .stApp label {color:#172b43;}
+  .stApp [data-testid="stWidgetLabel"] p {color:#344a62 !important; font-weight:600;}
+  .stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stCaptionContainer"] p {color:#52667c !important;}
+  .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {background:#08745f; color:#fff; border:1px solid #08745f; font-weight:700; border-radius:9px; min-height:2.8rem;}
+  .stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {background:#065d4d; color:#fff; border-color:#065d4d;}
+  .stButton > button, .stDownloadButton > button, .stLinkButton > a {background:#fff; color:#20374f; border:1px solid #b8c7d6; border-radius:9px; font-weight:600; transition:background .15s ease,border-color .15s ease,transform .15s ease;}
+  .stButton > button:hover, .stDownloadButton > button:hover, .stLinkButton > a:hover {background:#f1f6f9; color:#14283f; border-color:#08745f; transform:translateY(-1px);}
+  .stButton > button:disabled {background:#e8edf2 !important; color:#617286 !important; border-color:#d3dce5 !important; opacity:1 !important;}
+  .stTextInput input, .stTextArea textarea, [data-baseweb="input"] input, [data-baseweb="textarea"] textarea {background:#fff !important; color:#172b43 !important; border:1px solid #b8c7d6 !important; border-radius:9px; caret-color:#08745f;}
+  .stTextInput input::placeholder, .stTextArea textarea::placeholder {color:#6a7b8e !important; opacity:1;}
+  .stTextInput input:disabled, .stTextArea textarea:disabled {background:#edf1f5 !important; color:#52667c !important; opacity:1;}
+  input[type="checkbox"], input[type="radio"] {accent-color:#08745f;}
+  [data-baseweb="select"] > div {background:#fff !important; color:#172b43 !important; border-color:#b8c7d6 !important;}
+  [role="listbox"], [role="option"] {background:#fff !important; color:#172b43 !important;}
+  [data-testid="stMetric"] {background:linear-gradient(145deg,#fff,#f5f8fb); border:1px solid #d5dfe9; padding:.8rem 1rem; border-radius:12px;}
+  [data-testid="stMetricLabel"] {color:#52667c !important;}
+  [data-testid="stMetricValue"] {color:#172b43 !important; font-size:1.4rem;}
+  .stTabs [data-baseweb="tab-list"] {gap:.45rem; border-bottom:1px solid #cbd7e2;}
+  .stTabs [data-baseweb="tab"] {color:#52667c !important; border-radius:8px 8px 0 0; padding:.65rem 1rem;}
+  .stTabs [data-baseweb="tab"][aria-selected="true"] {color:#075d4d !important; border-bottom:3px solid #08745f; font-weight:700;}
+  [data-testid="stExpander"] {border:1px solid #d5dfe9; border-radius:11px; background:#fff;}
+  [data-testid="stExpander"] summary, [data-testid="stExpander"] summary p {color:#20374f !important;}
+  [data-testid="stCode"] {border:1px solid #d5dfe9; border-radius:10px; background:#f2f5f8;}
+  [data-testid="stStatusWidget"] {background:#fff; border:1px solid #d5dfe9; border-radius:12px;}
   .stAlert {border-radius:10px;}
-  [data-testid="stExpander"] {border:1px solid #29384a; border-radius:11px; background:rgba(13,21,31,.72);}
-  [data-testid="stCode"] {border:1px solid #253448; border-radius:10px;}
   div[data-testid="stMarkdownContainer"] p {line-height:1.55;}
   @media (max-width:760px) {.hero {grid-template-columns:1fr; align-items:start; padding:1.2rem 0;} .hero-tag {width:max-content; margin-top:.25rem;} .brand {letter-spacing:.1em;}}
   footer {visibility:hidden;}
@@ -386,4 +397,4 @@ with checks_tab:
         report_text = report["root"] + "\n\n" + "\n".join(f"{check['status'].upper()} {check['name']}: {check['summary']}\n{check.get('details', '')}" for check in report["checks"])
         st.download_button("Download report", report_text, file_name="harness-report.txt", key="download_harness_report")
 
-st.markdown("<div style='height:2rem'></div><p style='color:#748397;font-size:.76rem'>Changes stay in the local checkout until you click Forge's GitHub commit button.</p>", unsafe_allow_html=True)
+st.markdown("<div style='height:2rem'></div><p style='color:#52667c;font-size:.76rem'>Changes stay in the local checkout until you click Forge's GitHub commit button.</p>", unsafe_allow_html=True)
