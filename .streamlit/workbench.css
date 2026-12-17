@@ -1,0 +1,53 @@
+:root {--ink:#172036;--muted:#516078;--line:#dce2ec;--blue:#3945ca;--paper:#fff}
+.stApp {background:#f5f7fb;color:var(--ink)}
+[data-testid="stHeader"] {background:transparent}
+.block-container {max-width:1190px;padding:3.5rem 2.2rem 3rem}
+.dw-head,.dw-brand,.dw-status,.dw-tags,.dw-outcome {display:flex;align-items:center;gap:12px}
+.dw-head {justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}
+.dw-brand {font-weight:750;letter-spacing:-.045em;font-size:1.42rem}
+.dw-brand small {border-left:1px solid #bcc5d5;padding-left:14px;letter-spacing:0;font-size:.88rem;color:var(--muted);font-weight:500}
+.dw-tags {gap:8px;flex-wrap:wrap}
+.dw-status {font-size:.8rem;font-weight:600;gap:7px;border:1px solid var(--line);border-radius:24px;padding:5px 12px;background:white;color:#39465b}
+.dw-status::before {content:"";width:8px;height:8px;border-radius:50%;background:#ba7416}
+.dw-status.on::before {background:#0b8964}
+.dw-hero {position:relative;isolation:isolate;overflow:hidden;border:1px solid #cdd6f7;border-radius:18px;background:linear-gradient(100deg,#eef1ff,#e8edff);padding:24px 30px;margin:0 0 6px}
+.dw-hero.audit {background:linear-gradient(100deg,#e7f7f2,#d9f3ec);border-color:#bedfd7;--blue:#076652}
+.dw-hero.checks {background:linear-gradient(100deg,#e7f1ff,#dcecff);border-color:#c0d7f4;--blue:#225c9b}
+.dw-hero svg {position:absolute;right:3%;top:50%;transform:translateY(-50%);height:165px;width:26%;color:var(--blue);z-index:-1}
+.dw-label {font-size:.73rem;letter-spacing:.105em;font-weight:750;color:var(--blue);text-transform:uppercase}
+.dw-title {font-size:2rem;font-weight:750;letter-spacing:-.045em;line-height:1.2;margin:7px 0}
+.dw-body {color:#3e4c64;font-size:.95rem;max-width:68%;line-height:1.5}
+.dw-outcome {justify-content:space-between;flex-wrap:wrap;margin:.2rem 0 .6rem}
+.dw-outcome b {font-size:1.12rem;letter-spacing:-.022em}
+.dw-outcome span {font-size:.85rem;font-weight:600;color:var(--muted)}
+[data-testid="stVerticalBlockBorderWrapper"],[data-testid="stVerticalBlock"][style*="border: 1px"] {background:var(--paper);border-color:var(--line)!important;border-radius:15px!important}
+.stApp [data-testid="stCaptionContainer"] p {color:#526078;font-size:.85rem;line-height:1.5}
+.stApp [data-testid="stWidgetLabel"] p {font-weight:600;color:var(--ink)}
+.stApp [data-baseweb="input"],.stApp [data-baseweb="textarea"] {border:1px solid #bdc8db;background:#fff;border-radius:10px}
+.stApp [data-baseweb="input"]:focus-within,.stApp [data-baseweb="textarea"]:focus-within {border-color:var(--blue);box-shadow:0 0 0 3px #e5e9ff}
+.stApp input,.stApp textarea {color:var(--ink)!important;background:#fff!important;caret-color:var(--blue)}
+.stApp input::placeholder,.stApp textarea::placeholder {color:#62708a!important;opacity:1}
+.stApp button[kind] {border-radius:9px;min-height:2.6rem;font-weight:600}
+.stApp button[kind] p {color:inherit;font-weight:600}
+.stApp button[kind="primary"],.stApp button[kind="primaryFormSubmit"] {background:var(--blue);color:#fff;border-color:var(--blue)}
+.stApp button[kind="primary"]:hover,.stApp button[kind="primaryFormSubmit"]:hover {background:#2934a7}
+.stApp button[kind]:disabled {background:#e6ebf4!important;border-color:var(--line)!important;color:#536078!important;opacity:1}
+.st-key-builder_commit button[kind]:enabled {background:#08745f;border-color:#08745f;color:#fff}
+.st-key-builder_commit button[kind]:enabled:hover {background:#085946}
+.st-key-workflow [role="radiogroup"] {display:grid;grid-template-columns:repeat(3,1fr);gap:6px;background:#e6ebf3;padding:5px;border-radius:13px}
+.st-key-workflow [role="radiogroup"] label {margin:0;padding:.65rem .2rem;justify-content:center;border-radius:9px;cursor:pointer;color:#46536a}
+.st-key-workflow [role="radiogroup"] label>div:first-child {position:absolute;opacity:0;width:1px}
+.st-key-workflow [role="radiogroup"] label:has(input:checked) {background:white;color:#3039b0;box-shadow:0 1px 4px #18254820}
+.st-key-workflow [role="radiogroup"] label:focus-within {outline:2px solid #5964dd}
+.st-key-workflow [role="radiogroup"] p {color:inherit;font-weight:650}
+[data-testid="stExpander"] {background:white;border-radius:11px}
+[data-testid="stExpander"] summary {color:var(--ink)}
+[data-testid="stCode"] {border:1px solid var(--line);border-radius:10px}
+.stApp [data-testid="stForm"] {background:white;border-color:var(--line);border-radius:14px}
+.stApp h3,.stApp h4 {letter-spacing:-.025em;color:var(--ink)}
+@media(max-width:740px){
+ .block-container {padding:3.3rem 1rem 2rem}
+ .dw-hero {padding:20px}.dw-body {max-width:100%}.dw-hero svg,.dw-brand small {display:none}
+ .dw-status {font-size:.75rem}.dw-title {font-size:1.7rem}
+ .st-key-workflow [role="radiogroup"] label p {font-size:.87rem}
+}

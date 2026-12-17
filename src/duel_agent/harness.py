@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import fnmatch
 import os
 import re
 import shutil
@@ -71,10 +70,15 @@ class HarnessReport:
 
 def _run(name: str, command: list[str], root: Path, cwd: Path | None = None) -> Check:
     started = time.monotonic()
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in {"GROQ_API_KEY", "GROQ_API_KEYY", "GITHUB_TOKEN", "GH_TOKEN"}}
     try:
         result = subprocess.run(command, cwd=cwd or root, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS,
-                                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                                encoding="utf-8", errors="replace", env={**env, "PYTHONDONTWRITEBYTECODE": "1"})
         output = (result.stdout + "\n" + result.stderr).strip()
+        if name == "Python tests" and result.returncode == 0 and re.search(r"(?m)^Ran 0 tests? in ", output):
+            return Check(name, "skipped", "Python discovery ran zero tests. Check the runner and test directory.",
+                         output[-12000:], time.monotonic() - started)
         return Check(name, "passed" if result.returncode == 0 else "failed",
                      f"Exited with code {result.returncode}.", output[-12000:], time.monotonic() - started)
     except subprocess.TimeoutExpired as exc:
@@ -84,27 +88,16 @@ def _run(name: str, command: list[str], root: Path, cwd: Path | None = None) -> 
         return Check(name, "failed", f"Could not start command: {exc}", duration_seconds=time.monotonic() - started)
 
 
-def _has_files(root: Path, patterns: tuple[str, ...]) -> bool:
-    return any(any(root.glob(pattern)) for pattern in patterns)
-
-
-def _find_named_files(root: Path, name: str) -> list[Path]:
-    found: list[Path] = []
+def _inventory(root: Path) -> list[Path]:
+    """Build one stable list for all project, config and syntax detectors."""
+    files = []
     for current, directories, names in os.walk(root):
-        directories[:] = [directory for directory in directories if directory.lower() not in SKIP_DIRS]
-        if name in names:
-            found.append(Path(current) / name)
-    return found
-
-
-def _find_project_manifests(root: Path) -> list[Path]:
-    found: list[Path] = []
-    for current, directories, names in os.walk(root):
-        directories[:] = [directory for directory in directories if directory.lower() not in SKIP_DIRS]
-        for name in names:
-            if any(fnmatch.fnmatch(name, pattern) for pattern in PROJECT_MANIFESTS):
-                found.append(Path(current) / name)
-    return found
+        directories[:] = sorted(d for d in directories if d.lower() not in SKIP_DIRS)
+        for name in sorted(names):
+            path = Path(current) / name
+            if not path.is_symlink() and path.is_file():
+                files.append(path)
+    return files
 
 
 def _command_works(executable: str | None) -> bool:
@@ -116,11 +109,40 @@ def _command_works(executable: str | None) -> bool:
         return False
 
 
-def _check_config_syntax(root: Path, report: HarnessReport) -> None:
-    json_files = [path for path in _files_with_suffixes(root, {".json"})
-                  if path.name in {"package.json", "package-lock.json", "tsconfig.json", "composer.json", "manifest.json"}]
-    yaml_files = _files_with_suffixes(root, {".yml", ".yaml"})
-    toml_files = _files_with_suffixes(root, {".toml"})
+def _check_render_commands(data: object, report: HarnessReport) -> None:
+    """Catch common CLI mistakes. This does not validate the remote Blueprint schema."""
+    if not isinstance(data, dict) or "services" not in data:
+        return
+    services = data["services"]
+    if not isinstance(services, list):
+        report.checks.append(Check("Render commands", "failed", "render.yaml must list services as a sequence."))
+        return
+    issues = []
+    examined = 0
+    for number, service in enumerate(services, 1):
+        if not isinstance(service, dict):
+            issues.append(f"render.yaml service {number} must be a mapping.")
+            continue
+        command = service.get("startCommand")
+        if command is None:
+            continue
+        examined += 1
+        if not isinstance(command, str) or not command.strip():
+            issues.append(f"render.yaml service {number} has an empty startCommand.")
+        elif re.search(r"(?:^|\s)--(?:server\.)?(?:port|host|address)(?:=|\s+)?(?=$|\s*--)", command.strip()):
+            issues.append(f"render.yaml service {number} has a missing host or port argument. Check the value after the flag.")
+    if issues or examined:
+        report.checks.append(Check("Render commands", "failed" if issues else "passed",
+                                   f"Found {len(issues)} Render command issue(s)." if issues else
+                                   f"Checked {examined} start command(s) for empty values and missing flag arguments.",
+                                   "\n".join(issues)))
+
+
+def _check_config_syntax(root: Path, report: HarnessReport, files: list[Path]) -> None:
+    json_files = [path for path in files if path.name in
+                  {"package.json", "package-lock.json", "tsconfig.json", "composer.json", "manifest.json"}]
+    yaml_files = [path for path in files if path.suffix.lower() in {".yml", ".yaml"}]
+    toml_files = [path for path in files if path.suffix.lower() == ".toml"]
 
     if json_files:
         started, errors = time.monotonic(), []
@@ -148,7 +170,11 @@ def _check_config_syntax(root: Path, report: HarnessReport) -> None:
                     if path.stat().st_size > 1_000_000:
                         errors.append(f"{path.relative_to(root)}: file exceeds the 1 MB syntax-check limit")
                     else:
-                        yaml.compose(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+                        content = path.read_text(encoding="utf-8-sig")
+                        if path == root / "render.yaml":
+                            _check_render_commands(yaml.load(content, Loader=yaml.BaseLoader), report)
+                        else:
+                            yaml.compose(content, Loader=yaml.BaseLoader)
                 except (OSError, UnicodeError, yaml.YAMLError) as exc:
                     mark = getattr(exc, "problem_mark", None)
                     suffix = f" at line {mark.line + 1}" if mark else ""
@@ -226,18 +252,6 @@ def _check_python_syntax(files: list[Path], report: HarnessReport) -> None:
     report.checks.append(Check("Python syntax", "failed" if errors else "passed",
                                f"{len(errors)} syntax/encoding error(s) across {len(files)} Python files." if errors else f"Parsed {len(files)} Python files successfully.",
                                "\n".join(errors), time.monotonic() - started))
-
-
-def _python_files(root: Path) -> list[Path]:
-    return _files_with_suffixes(root, {".py"})
-
-
-def _files_with_suffixes(root: Path, suffixes: set[str]) -> list[Path]:
-    files: list[Path] = []
-    for current, directories, names in os.walk(root):
-        directories[:] = [name for name in directories if name.lower() not in SKIP_DIRS]
-        files.extend(Path(current) / name for name in names if Path(name).suffix.lower() in suffixes)
-    return files
 
 
 class _HTMLAuditParser(HTMLParser):
@@ -349,7 +363,10 @@ def _check_css(files: list[Path], root: Path, report: HarnessReport) -> None:
         stack: list[tuple[str, int]] = []
         quote: str | None = None
         escaped = False
-        for offset, char in enumerate(cleaned):
+        line_no = 1
+        for char in cleaned:
+            if char == "\n":
+                line_no += 1
             if quote:
                 if escaped:
                     escaped = False
@@ -361,11 +378,11 @@ def _check_css(files: list[Path], root: Path, report: HarnessReport) -> None:
             if char in {"'", '"'}:
                 quote = char
             elif char in "({[":
-                stack.append((char, cleaned.count("\n", 0, offset) + 1))
+                stack.append((char, line_no))
             elif char in ")}]":
                 pairs = {")": "(", "}": "{", "]": "["}
                 if not stack or stack[-1][0] != pairs[char]:
-                    errors.append(f"{path.relative_to(root)}: unmatched {char!r} near line {cleaned.count(chr(10), 0, offset) + 1}")
+                    errors.append(f"{path.relative_to(root)}: unmatched {char!r} near line {line_no}")
                 else:
                     stack.pop()
         if quote:
@@ -377,8 +394,7 @@ def _check_css(files: list[Path], root: Path, report: HarnessReport) -> None:
 
 
 def _is_python_test(path: Path, root: Path) -> bool:
-    relative = path.relative_to(root)
-    return path.name.startswith("test_") and (len(relative.parts) == 1 or relative.parts[0] == "tests")
+    return path.name.startswith("test_") or path.name.endswith("_test.py")
 
 
 def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
@@ -388,9 +404,17 @@ def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
         raise ValueError(f"Workspace is not a directory: {root}")
     report = HarnessReport(str(root), mode="full" if full else "quick")
 
-    source_files = _files_with_suffixes(root, {".py", ".html", ".htm", ".css", ".js", ".mjs", ".cjs"})
-    manifest_files = _find_project_manifests(root)
-    _check_config_syntax(root, report)
+    files = _inventory(root)
+
+    def named(name: str) -> list[Path]:
+        return [path for path in files if path.name == name]
+
+    def matching(extensions: set[str]) -> list[Path]:
+        return [path for path in files if path.suffix.lower() in extensions]
+
+    source_files = matching({".py", ".html", ".htm", ".css", ".js", ".mjs", ".cjs"})
+    manifest_files = [path for path in files if path.name in PROJECT_MANIFESTS or path.suffix.lower() in {".sln", ".csproj"}]
+    _check_config_syntax(root, report, files)
     py_files = [path for path in source_files if path.suffix.lower() == ".py"]
     html_files = [path for path in source_files if path.suffix.lower() in {".html", ".htm"}]
     css_files = [path for path in source_files if path.suffix.lower() == ".css"]
@@ -419,48 +443,46 @@ def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
     if js_files:
         node = shutil.which("node")
         if node:
-            test_jobs.extend(("JavaScript syntax", [node, "--check", str(path)], root) for path in js_files)
+            test_jobs.extend((f"JavaScript syntax ({path.relative_to(root).as_posix()})", [node, "--check", str(path)], root) for path in js_files)
         else:
             report.checks.append(Check("JavaScript syntax", "skipped", "Node.js is not installed."))
 
-    package_files = _find_named_files(root, "package.json")
+    package_files = named("package.json")
     for package_file in package_files:
         try:
             package = json.loads(package_file.read_text(encoding="utf-8"))
+            if not isinstance(package, dict) or not isinstance(package.get("scripts", {}), dict):
+                raise ValueError("Expected an object with an optional scripts object.")
             scripts = package.get("scripts", {})
             package_dir = package_file.parent
             test_script = scripts.get("test", "")
             if isinstance(test_script, str) and "no test specified" in test_script.casefold():
                 report.checks.append(Check("Node tests", "skipped", f"{package_dir.relative_to(root)} has npm's placeholder test script; no automated tests are configured."))
+            elif test_script and not full:
+                report.checks.append(Check(f"Node tests ({package_dir.relative_to(root)})", "skipped", "Skipped in quick scan."))
             elif shutil.which("npm") and test_script:
                 suite_name = f"Node tests ({package_dir.relative_to(root)})"
                 test_jobs.append((suite_name, ["npm", "test", "--prefix", str(package_dir)], root))
                 test_suites.append(suite_name)
             elif test_script:
                 report.checks.append(Check("Node tests", "skipped", f"npm is not installed; could not run tests in {package_dir.relative_to(root)}."))
-            elif shutil.which("node") and _has_files(package_dir, ("test/**/*.test.js", "tests/**/*.test.js", "*.test.js")):
+            elif shutil.which("node") and any(
+                path.name.endswith(".test.js") and (path.parent == package_dir or
+                    path.is_relative_to(package_dir / "tests") or path.is_relative_to(package_dir / "test"))
+                for path in js_files
+            ):
                 suite_name = f"Node tests ({package_dir.relative_to(root)})"
                 test_jobs.append((suite_name, ["node", "--test"], package_dir))
                 test_suites.append(suite_name)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             report.checks.append(Check(f"package.json ({package_file.parent.relative_to(root)})", "failed", f"Could not parse package.json: {exc}"))
 
-    if package_files and not full:
-        for package_file in package_files:
-            try:
-                scripts = json.loads(package_file.read_text(encoding="utf-8")).get("scripts", {})
-            except (OSError, json.JSONDecodeError):
-                continue
-            test_script = scripts.get("test", "")
-            if test_script and "no test specified" not in str(test_script).casefold():
-                report.checks.append(Check(f"Node tests ({package_file.parent.relative_to(root)})", "skipped", "Skipped in quick scan; choose Full suite to run tests."))
-
-    dockerfiles = _find_named_files(root, "Dockerfile")
-    jenkinsfiles = _find_named_files(root, "Jenkinsfile")
+    dockerfiles = named("Dockerfile")
+    jenkinsfiles = named("Jenkinsfile")
     _check_dockerfiles(dockerfiles, root, report)
-    shell_files = _files_with_suffixes(root, {".sh"})
+    shell_files = matching({".sh"})
     bash = shutil.which("bash")
-    if _command_works(bash):
+    if shell_files and _command_works(bash):
         test_jobs.extend((f"Shell syntax ({path.relative_to(root)})", [bash, "-n", str(path)], root) for path in shell_files)
     elif shell_files:
         report.checks.append(Check("Shell syntax", "skipped", "Bash is not available in this environment; shell scripts were discovered but not parsed."))
@@ -471,7 +493,7 @@ def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
         components.extend(f"Jenkins pipeline: {path.relative_to(root).as_posix()}" for path in jenkinsfiles)
         other_manifests = [path for path in manifest_files if path.name != "package.json"]
         components.extend(f"Project manifest: {path.relative_to(root).as_posix()}" for path in other_manifests)
-        workflow_files = [path for path in _files_with_suffixes(root, {".yml", ".yaml"}) if ".github" in path.parts and "workflows" in path.parts]
+        workflow_files = [path for path in matching({".yml", ".yaml"}) if ".github" in path.parts and "workflows" in path.parts]
         components.extend(f"GitHub Actions: {path.relative_to(root).as_posix()}" for path in workflow_files)
         report.checks.append(Check("Project detection", "passed", "Detected " + "; ".join(components) + "."))
         hadolint = shutil.which("hadolint")
@@ -484,16 +506,16 @@ def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
             report.checks.append(Check(f"Jenkins pipeline ({path.relative_to(root).as_posix()})", "skipped", "Pipeline file was detected; Jenkins/Groovy validation is not configured in this harness."))
 
     test_targets: list[tuple[str, Path, str, list[str]]] = []
-    test_targets.extend(("Go tests", path.parent, "go", ["test", "./..."]) for path in _find_named_files(root, "go.mod"))
-    test_targets.extend(("Rust tests", path.parent, "cargo", ["test", "--workspace"]) for path in _find_named_files(root, "Cargo.toml"))
-    test_targets.extend(("Maven tests", path.parent, "mvn", ["-B", "test"]) for path in _find_named_files(root, "pom.xml"))
-    gradle_files = _find_named_files(root, "build.gradle") + _find_named_files(root, "build.gradle.kts")
+    test_targets.extend(("Go tests", path.parent, "go", ["test", "./..."]) for path in named("go.mod"))
+    test_targets.extend(("Rust tests", path.parent, "cargo", ["test", "--workspace"]) for path in named("Cargo.toml"))
+    test_targets.extend(("Maven tests", path.parent, "mvn", ["-B", "test"]) for path in named("pom.xml"))
+    gradle_files = named("build.gradle") + named("build.gradle.kts")
     for path in gradle_files:
         wrapper = path.parent / ("gradlew.bat" if os.name == "nt" else "gradlew")
         executable = str(wrapper) if wrapper.is_file() else "gradle"
         args = ["test", "--no-daemon"]
         test_targets.append(("Gradle tests", path.parent, executable, args))
-    solution_files = _files_with_suffixes(root, {".sln", ".csproj"})
+    solution_files = matching({".sln", ".csproj"})
     dotnet_targets = [path for path in solution_files if path.suffix.lower() == ".sln"] or [path for path in solution_files if path.suffix.lower() == ".csproj"]
     test_targets.extend((".NET tests", path.parent, "dotnet", ["test", str(path)]) for path in dotnet_targets)
     for name, cwd, executable, args in test_targets:

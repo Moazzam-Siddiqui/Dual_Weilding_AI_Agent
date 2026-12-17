@@ -73,10 +73,10 @@ def _git_output(args: list[str], cwd: Path) -> str:
     return result.stdout.strip()
 
 
-def connect_github_repo(value: str) -> dict:
+def connect_github_repo(value: str, *, cache_root: Path | None = None) -> dict:
     """Clone/update a public repo, preserving any local agent edits in the cache."""
     info = parse_github_url(value)
-    cache_root = Path(tempfile.gettempdir()) / "dual-weilding-agents" / "repositories"
+    cache_root = cache_root or Path(tempfile.gettempdir()) / "dual-weilding-agents" / "repositories"
     cache_root.mkdir(parents=True, exist_ok=True)
     cache_key = hashlib.sha256(f"{info['clone_url']}#{info['branch'] or ''}".encode()).hexdigest()[:12]
     target = cache_root / f"{info['owner']}-{info['repo']}-{cache_key}"
@@ -161,7 +161,7 @@ def commit_forge_changes(workspace: str | Path, repo_info: dict, paths: list[str
     """Commit only Forge-touched files, then push one non-forced update to the connected branch."""
     token = token or get_github_token()
     if not token:
-        raise GitHubRepoError("Set GITHUB_TOKEN with repository Contents: write permission to enable automatic commits.")
+        raise GitHubRepoError("Set GITHUB_TOKEN with repository Contents: write permission to enable manual pushes.")
     root = Path(workspace).expanduser().resolve()
     if not root.is_dir():
         raise GitHubRepoError("The connected repository workspace is no longer available.")
@@ -177,6 +177,8 @@ def commit_forge_changes(workspace: str | Path, repo_info: dict, paths: list[str
     if ref_check.returncode != 0:
         raise GitHubRepoError("The connected branch name is not valid for a Git commit.")
 
+    if repo_info.get("base_commit") and _git_output(["rev-parse", "HEAD"], root) != repo_info["base_commit"]:
+        raise GitHubRepoError("The branch moved since the repository was connected. Reconnect and review the checkout.")
     safe_paths: list[str] = []
     for raw_path in paths:
         normalized = str(raw_path).replace("\\", "/")
@@ -184,7 +186,7 @@ def commit_forge_changes(workspace: str | Path, repo_info: dict, paths: list[str
         if not normalized or normalized.startswith("/") or any(part in {"", ".", ".."} for part in parts):
             raise GitHubRepoError("A changed path is not a safe repository-relative file path.")
         if any(part.lower() in {".git", ".venv", "venv", "node_modules", "dist", "build", "target"} for part in parts):
-            raise GitHubRepoError("Generated or version-control files cannot be included in an automatic commit.")
+            raise GitHubRepoError("Generated or version-control files cannot be included in a Forge commit.")
         name = parts[-1].lower()
         if ((name.startswith(".env") and name != ".env.example") or name in SENSITIVE_COMMIT_NAMES or name.startswith(("secrets.", "credentials."))
                 or Path(name).suffix in SENSITIVE_COMMIT_SUFFIXES):
@@ -193,7 +195,7 @@ def commit_forge_changes(workspace: str | Path, repo_info: dict, paths: list[str
         for part in parts:
             candidate = candidate / part
             if candidate.is_symlink():
-                raise GitHubRepoError("Symlink paths cannot be included in an automatic commit.")
+                raise GitHubRepoError("Symlink paths cannot be included in a Forge commit.")
         path = candidate.resolve()
         if root not in path.parents or not path.is_file():
             raise GitHubRepoError(f"Changed file is missing or outside the checkout: {normalized}")
@@ -204,7 +206,7 @@ def commit_forge_changes(workspace: str | Path, repo_info: dict, paths: list[str
 
     existing_staged = _git_output(["diff", "--cached", "--name-only"], root)
     if existing_staged.strip():
-        raise GitHubRepoError("The checkout already has staged changes; automatic commit stopped to preserve them.")
+        raise GitHubRepoError("The checkout already has staged changes; commit stopped to preserve them.")
     add = _run_local_git(["add", "--", *safe_paths], root)
     if add.returncode != 0:
         _run_local_git(["reset", "-q", "HEAD", "--", *safe_paths], root, timeout=20)
@@ -252,18 +254,38 @@ def commit_forge_changes(workspace: str | Path, repo_info: dict, paths: list[str
             "branch": branch, "message": f"Commit {commit_sha[:10]} pushed to {branch}."}
 
 
+def checkout_paths(workspace: str | Path) -> list[str]:
+    """Preserve the leading space in Git's two-column status and literal path characters."""
+    result = _run_local_git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], Path(workspace))
+    if result.returncode:
+        raise GitHubRepoError("Git could not read the working tree.")
+    return sorted(record[3:] for record in result.stdout.split("\0") if record)
+
+
+def checkout_signature(workspace: str | Path, paths: list[str]) -> str:
+    """Bind review to the exact file contents, including untracked files."""
+    root = Path(workspace).resolve()
+    digest = hashlib.sha256()
+    for name in sorted(paths):
+        path = root / name
+        if path.is_symlink() or path.resolve() != path or root not in path.parents or not path.is_file():
+            raise GitHubRepoError("A changed file was moved or deleted. Review the checkout before committing.")
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def get_local_checkout_changes(workspace: str | Path) -> tuple[list[str], str]:
     """Return a reviewable patch for tracked edits and untracked text files."""
     root = Path(workspace).expanduser().resolve()
-    status = _git_output(["status", "--short", "--untracked-files=all"], root)
-    names = [line[3:].strip() for line in status.splitlines() if len(line) > 3]
-    tracked = subprocess.run(["git", "diff", "--no-ext-diff", "HEAD", "--", "."], cwd=root,
-                             capture_output=True, text=True, timeout=20)
+    names = checkout_paths(root)
+    if not names:
+        return [], ""
+    tracked = _run_local_git(["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", "."], root, timeout=20)
     if tracked.returncode != 0:
         raise GitHubRepoError("Could not create a diff for the local checkout.")
     parts = [tracked.stdout] if tracked.stdout.strip() else []
-    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root,
-                               capture_output=True, text=True, timeout=20)
+    untracked = _run_local_git(["ls-files", "--others", "--exclude-standard", "-z"], root, timeout=20)
     if untracked.returncode != 0:
         raise GitHubRepoError("Could not list new files in the local checkout.")
     for raw_name in untracked.stdout.split("\0"):
@@ -271,7 +293,10 @@ def get_local_checkout_changes(workspace: str | Path) -> tuple[list[str], str]:
             continue
         relative = Path(raw_name)
         path = (root / relative).resolve()
-        if root not in path.parents or path.name.lower().startswith(".env") or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}:
+        name = path.name.lower()
+        if (root not in path.parents or path != root / relative or name in SENSITIVE_COMMIT_NAMES
+                or (name.startswith(".env") and name != ".env.example")
+                or name.startswith(("secrets.", "credentials.")) or path.suffix.lower() in SENSITIVE_COMMIT_SUFFIXES):
             continue
         try:
             if not path.is_file() or path.stat().st_size > 160_000:
@@ -283,5 +308,5 @@ def get_local_checkout_changes(workspace: str | Path) -> tuple[list[str], str]:
         patch = "\n".join(difflib.unified_diff([], lines, fromfile="/dev/null", tofile=f"b/{relative.as_posix()}", lineterm=""))
         if patch:
             parts.append(patch)
-    return names, "\n\n".join(parts)[:100_000]
+    return names, "\n\n".join(parts)
 
