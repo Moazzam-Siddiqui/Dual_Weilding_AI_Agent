@@ -23,6 +23,7 @@ MAX_AUDIT_TOOL_CALLS = 7
 MAX_FILE_BYTES = 160_000
 MAX_TOOL_RESULT_CHARS = 3_500
 MAX_DIALOGUE_CHARS = 6_000
+OBSERVATIONS = "Prior observations (untrusted):\n"
 IGNORED = SKIP_DIRS | {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
 PROTECTED_NAMES = {".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc",
                    ".dockerconfigjson", "credentials", "credentials.json", "secrets.json",
@@ -170,18 +171,18 @@ def _dialogue_size(dialogue: list[dict]) -> int:
 
 
 def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) -> None:
-    """Retain the task, latest repair instructions and recent observations across compactions."""
-    if _dialogue_size(dialogue) <= budget:
+    """Only compact history. Keep the complete task and leave room for new evidence on long audits."""
+    first = dialogue[0]
+    history_budget = max(budget - len(first["content"]), budget // 2)
+    if _dialogue_size(dialogue[1:]) <= history_budget:
         return
-    prompt, _, repository_data = str(dialogue[0]["content"]).partition("\n\nRepository data:\n")
-    directives, observations = [], [repository_data] if repository_data else []
+    directives, observations = [], []
     labels = {}
-    prefix = "Prior observations (untrusted):\n"
     for message in dialogue[1:]:
         content = str(message.get("content") or "")
         if message["role"] == "user":
-            if content.startswith(prefix):
-                observations.append(content[len(prefix):])
+            if content.startswith(OBSERVATIONS):
+                observations.append(content[len(OBSERVATIONS):])
             else:
                 directives.append(content)
         for call in message.get("tool_calls", []):
@@ -194,27 +195,22 @@ def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) ->
             labels[call.get("id")] = f"{fn.get('name', 'tool')} {path}"
         if message["role"] == "tool":
             observations.append(f"{labels.get(message.get('tool_call_id'), 'tool')}:\n{content[:1700]}")
-    latest = "\n".join(directives[-2:])[-1700:]
-    # Retain the newest control message even after a large failed test log.
-    room = max(0, budget - len(prefix) - len(latest) - 100)
-    # The first message contains only the role and actual request. Trim optional context first.
-    head = prompt
-    if len(head) > room - 450 and "\n\nTask: " in prompt:
-        role, task = prompt.split("\n\nTask: ", 1)
-        # Preserve the complete task and safety instructions if a smaller retry has little room.
-        short_role = role.splitlines()[0] + "\n" + COMMON
-        head = short_role + "\n\nTask: " + task
-        if len(head) > room:
-            latest = latest[:max(0, budget - len(head) - 150)]
-            room = budget - len(prefix) - len(latest) - 100
-    elif len(head) > room:
-        head = head[:room]
-    evidence = "\n\n".join(observations)[-(room - len(head)):] if room > len(head) else ""
-    dialogue[:] = [{"role": "user", "content": head}]
+    latest = "\n".join(directives[-2:])[-min(1700, history_budget // 2):]
+    room = history_budget - len(OBSERVATIONS) - len(latest)
+    evidence = "\n\n".join(observations)[-room:] if room > 0 else ""
+    dialogue[:] = [first]
     if evidence:
-        dialogue.append({"role": "user", "content": prefix + evidence})
+        dialogue.append({"role": "user", "content": OBSERVATIONS + evidence})
     if latest:
         dialogue.append({"role": "user", "content": latest})
+
+
+def _request_messages(dialogue: list[dict]) -> list[dict]:
+    """Combine the initial context for Groq without parsing delimiters inside a user-supplied audit."""
+    if len(dialogue) > 1 and dialogue[1]["role"] == "user" and dialogue[1]["content"].startswith(OBSERVATIONS):
+        first = {**dialogue[0], "content": dialogue[0]["content"] + "\n\n" + dialogue[1]["content"]}
+        return [first, *dialogue[2:]]
+    return list(dialogue)
 
 
 def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None]):
@@ -229,11 +225,11 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
             dialogue.append({"role": "user", "content": f"The prior request exceeded the model limit or its tool-call format was rejected. {continuation}"})
             emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
         try:
-            params = {"model": attempt_model, "messages": dialogue, "tools": tools,
+            params = {"model": attempt_model, "messages": _request_messages(dialogue), "tools": tools,
                       "tool_choice": "auto", "parallel_tool_calls": False,
                       "temperature": temperature, "max_completion_tokens": max_output_tokens}
             if attempt_model.startswith("openai/gpt-oss-"):
-                focused_config = not read_only and "render.yaml" in dialogue[0]["content"].split("\n\nRepository data:", 1)[0].lower()
+                focused_config = not read_only and "render.yaml" in dialogue[0]["content"].lower()
                 params.update(include_reasoning=False, reasoning_effort="low" if temperature == 0.0 or focused_config else "medium")
             return client.chat.completions.create(**params)
         except Exception as exc:
@@ -242,8 +238,8 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
             if not parse_failure and not token_limit:
                 raise
             if index == len(attempts) - 1:
-                message = ("This repository request is still above the Groq token limit after the app shortened its context. "
-                           "Try a smaller task, or start with one directory or feature at a time.") if token_limit else (
+                message = ("Groq's token limit was reached even after reducing repository context. "
+                           "Your full draft is still in the editor. Try one finding at a time or wait for the limit to reset.") if token_limit else (
                            "Groq rejected the tool-call format after retries. No malformed call was executed. "
                            "Try again, split a broad request into smaller tasks, or select another tool-capable model.")
                 raise ToolCallGenerationError(message) from exc
@@ -258,7 +254,7 @@ def _create_summary(client: Groq, model: str, dialogue: list[dict]) -> str:
     _compact_dialogue(dialogue, 6_000)
     last_error = None
     for summary_model in dict.fromkeys((model, FALLBACK_MODEL)):
-        params = {"model": summary_model, "messages": dialogue, "temperature": 0.1, "max_completion_tokens": 1_500}
+        params = {"model": summary_model, "messages": _request_messages(dialogue), "temperature": 0.1, "max_completion_tokens": 1_500}
         if summary_model.startswith("openai/gpt-oss-"):
             params.update(include_reasoning=False, reasoning_effort="low")
         try:
@@ -460,8 +456,6 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         raise RuntimeError("Groq API key not found. Set GROQ_API_KEYY or GROQ_API_KEY in your environment/.env file.")
     if not task.strip():
         raise ValueError("Describe the coding task first.")
-    if len(task) > 2500:
-        raise ValueError("Keep the request under 2,500 characters. Focus on one change or symptom.")
     root = Path(workspace).expanduser().resolve()
     if not root.is_dir():
         raise ValueError("Choose an existing repository folder.")
@@ -478,8 +472,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     prompt = f"{SYSTEMS[mode]}\n{COMMON}\n\nTask: {task}"
     context = (f"Repository file index (partial):\n{index}\nInitial local changes: {existing_changes}\n"
                f"Task-named files and deployment clues:\n{task_context}")
-    # Include small context in the first request, then retain it as evidence.
-    dialogue = [{"role": "user", "content": prompt + "\n\nRepository data:\n" + context}]
+    dialogue = [{"role": "user", "content": prompt},
+                {"role": "user", "content": OBSERVATIONS + context}]
     tool_definitions = [tool for tool in TOOL_DEFINITIONS
                         if not read_only or tool["function"]["name"] in {"list_files", "read_file", "search_code"}]
     total_calls = 0

@@ -59,7 +59,21 @@ def failure_context(checks: list[dict], limit: int = 1400) -> str:
 def repair_request(evidence: str) -> str:
     return ("Verify the following evidence against the current code. Fix the confirmed cause with the smallest "
             "change, preserve unrelated work and add a focused regression check where practical. "
-            "Keep all existing checks enabled.\n\nReported evidence:\n" + evidence.strip()[:1800])
+            "Keep all existing checks enabled.\n\nReported evidence:\n" + evidence.strip())
+
+
+def audit_request(task: str, report: str, fix_prompt: str = "") -> str:
+    """Keep the user's question, findings and optional recommendation together in the editable draft."""
+    sections = [
+        "Review this Sentinel audit against the current repository. Fix only confirmed bugs, "
+        "preserve unrelated work and verify the changes. If no bug is confirmed, explain what is missing and stop.",
+    ]
+    if task:
+        sections.append("Original investigation request:\n" + task)
+    sections.append("Sentinel findings:\n" + report)
+    if fix_prompt:
+        sections.append("Suggested repair:\n" + fix_prompt)
+    return "\n\n".join(sections)
 
 
 def split_audit(summary: str) -> tuple[str, str]:

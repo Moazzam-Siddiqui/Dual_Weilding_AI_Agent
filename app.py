@@ -21,7 +21,7 @@ from duel_agent.github import (
     connect_github_repo, get_github_token, get_local_checkout_changes,
 )
 from duel_agent.harness import run_harness
-from duel_agent.prompts import AUDIT_TASK, PRESETS, failure_context, repair_request
+from duel_agent.prompts import AUDIT_TASK, PRESETS, audit_request, failure_context, repair_request
 
 st.set_page_config(page_title="Dual Weilding · Code workbench", page_icon="⚡", layout="wide")
 state = st.session_state
@@ -306,18 +306,21 @@ def show_report(mode: str, result: dict) -> None:
             st.markdown(result["summary"])
         if not builder and not result["error"]:
             with st.container(border=True):
-                draft = result.get("fix_prompt")
+                draft = result.get("fix_prompt", "")
+                audit = audit_request(result["task"], result["summary"], draft)
                 if draft:
                     st.markdown("#### Suggested fix for Forge")
                     st.code(draft, language="text", wrap_lines=True)
-                    action = "Send fix to Forge"
                 else:
                     st.markdown("#### Follow up in Forge")
-                    st.caption("No separate fix prompt was returned. Open the audit as context and specify the issue to address.")
-                    draft = "Review the following audit. Confirm the evidence in the repository before editing. If there is no confirmed bug, explain what is missing and stop.\n\n" + result["summary"][:1800]
-                    action = "Open audit in Forge"
-                st.button(action, type="primary", on_click=open_draft, args=("Forge", draft), key="handoff")
-                st.caption("Opens an editable request. Forge waits for you to run it.")
+                actions = st.columns(2 if draft else 1)
+                actions[0].button("Open audit in Forge", type="primary", on_click=open_draft,
+                                  args=("Forge", audit), key="handoff", use_container_width=True)
+                if draft:
+                    actions[1].button("Send fix only", on_click=open_draft, args=("Forge", draft),
+                                      key="handoff_fix", use_container_width=True)
+                st.caption(f"Full audit draft · {len(audit):,} characters, including the original request. "
+                           "Review and edit in Forge before running.")
         if builder:
             patch = result.get("patch") or "\n\n".join(c["diff"] for c in result["changes"])
             if patch:
@@ -349,9 +352,12 @@ def agent_panel(mode: str) -> None:
             st.markdown("#### " + ("Build request" if builder else "What should Sentinel investigate?"))
             for column, (title, prompt) in zip(st.columns(3), PRESETS[mode].items()):
                 column.button(title, key=mode + title, use_container_width=True, on_click=open_draft, args=(label, prompt))
-            task = st.text_area("Task for " + label, key=key, label_visibility="collapsed", max_chars=2500,
-                                height=150, placeholder=("Describe the change, where it belongs and what success looks like." if builder else
+            task = st.text_area("Task for " + label, key=key, label_visibility="collapsed",
+                                height=320 if len(state.get(key, "")) > 800 else 150,
+                                placeholder=("Describe the change, where it belongs and what success looks like." if builder else
                                 "Paste an error or describe what happened and what you expected. Leave blank for a repository audit."))
+            if task:
+                st.caption(f"{len(task):,} characters")
             if state.get(key + "_undo"):
                 st.button("Restore previous prompt", key=key + "_restore", on_click=open_draft,
                           args=(label, state[key + "_undo"]))
