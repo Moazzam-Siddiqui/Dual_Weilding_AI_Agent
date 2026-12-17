@@ -237,7 +237,8 @@ def run_workflow(mode: str, task: str, model: str, passes: int) -> None:
                 progress.update(label=event[:130])
                 progress.text(event)
 
-        result = run_agent(mode, task, root, model=model, max_iterations=passes, on_event=log)
+        result = run_agent(mode, task, root, model=model, max_iterations=passes, on_event=log,
+                           previous_report=state.get("latest_report"))
         result.update(events=events, task=task)
         state[mode + "_result"] = result
         state.latest_report = result["iterations"][-1]
@@ -268,6 +269,8 @@ def show_checks(report: dict, key: str, *, handoff: bool = True) -> None:
         status = check["status"]
         with st.expander(f"{icons[status]}  {check['name']}  ·  {status.title()}  ·  {check['duration_seconds']:.2f}s",
                          expanded=status == "failed"):
+            if comparison := check.get("comparison"):
+                st.caption(comparison)
             st.write(check["summary"])
             if check["details"]:
                 st.code(check["details"][-6000:], language="text")
@@ -279,6 +282,38 @@ def show_checks(report: dict, key: str, *, handoff: bool = True) -> None:
                     use_container_width=True)
         right.button("Prepare Forge repair", key=key + "_repair", on_click=open_draft,
                      args=("Forge", repair_request(evidence)), use_container_width=True)
+
+
+def show_sources(result: dict, builder: bool) -> None:
+    files = result.get("inspected", [])
+    citations = result.get("citations", [])
+    if builder:
+        if files:
+            with st.expander(f"Source files inspected · {len(files)}"):
+                st.text("\n".join(files))
+        return
+    matched = sum(item["matched"] for item in citations)
+    if not citations:
+        st.info("No source locations could be matched. Treat any diagnosis as a lead until reproduced.")
+    elif matched < len(citations):
+        st.warning(f"Unverified source locations · {len(citations) - matched}. Check these before editing.")
+    with st.expander(f"Source evidence · {matched}/{len(citations)} locations matched · {len(files)} files inspected",
+                     expanded=bool(citations) and matched < len(citations)):
+        st.caption("A match means Sentinel saw the cited lines. Reproduce the behavior to confirm the diagnosis.")
+        for item in citations:
+            st.text(item["location"] + ("  ·  Inspected" if item["matched"] else "  ·  Unverified"))
+            if item["matched"]:
+                st.code(item["snippet"], language="text", wrap_lines=True)
+        if files:
+            st.caption("Files with source excerpts")
+            st.text("\n".join(files))
+        if matched < len(citations):
+            missing = ", ".join(item["location"] for item in citations if not item["matched"])
+            follow_up = (f"Recheck these source locations first: {missing}. Inspect the current code and its callers. "
+                         "Correct inaccurate references and drop unsupported claims.\n\nPrior report to verify:\n" +
+                         result["summary"])
+            st.button("Draft a follow-up audit", key="recheck_sources", on_click=open_draft,
+                      args=("Sentinel", follow_up))
 
 
 def show_report(mode: str, result: dict) -> None:
@@ -304,19 +339,24 @@ def show_report(mode: str, result: dict) -> None:
             st.caption(checks_summary(latest))
         if result["summary"] != result["error"]:
             st.markdown(result["summary"])
+        if builder or not result["error"]:
+            show_sources(result, builder)
         if not builder and not result["error"]:
             with st.container(border=True):
                 draft = result.get("fix_prompt", "")
                 audit = audit_request(result["task"], result["summary"], draft)
+                supported = result.get("fix_supported", False)
                 if draft:
                     st.markdown("#### Suggested fix for Forge")
+                    if not supported:
+                        st.warning("The repair lacks a matching source reference. Open the full audit so Forge can investigate first.")
                     st.code(draft, language="text", wrap_lines=True)
                 else:
                     st.markdown("#### Follow up in Forge")
-                actions = st.columns(2 if draft else 1)
+                actions = st.columns(2 if supported else 1)
                 actions[0].button("Open audit in Forge", type="primary", on_click=open_draft,
                                   args=("Forge", audit), key="handoff", use_container_width=True)
-                if draft:
+                if supported:
                     actions[1].button("Send fix only", on_click=open_draft, args=("Forge", draft),
                                       key="handoff_fix", use_container_width=True)
                 st.caption(f"Full audit draft · {len(audit):,} characters, including the original request. "

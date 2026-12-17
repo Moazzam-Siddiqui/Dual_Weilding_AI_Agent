@@ -13,6 +13,7 @@ from typing import Callable
 
 from groq import Groq
 
+from .context import DEPLOY_FILES, ENTRY_POINTS, FILE, MANIFESTS, SOURCE_SUFFIXES, audit_evidence, select_sources
 from .prompts import COMMON, SYSTEMS, failure_context, split_audit
 from .harness import Check, HarnessReport, SKIP_DIRS, run_harness
 
@@ -23,6 +24,8 @@ MAX_AUDIT_TOOL_CALLS = 7
 MAX_FILE_BYTES = 160_000
 MAX_TOOL_RESULT_CHARS = 3_500
 MAX_DIALOGUE_CHARS = 6_000
+# Leave space for the filename and tool metadata even when the initial task is long.
+MAX_EXCERPT_CHARS = MAX_DIALOGUE_CHARS // 2 - 300
 OBSERVATIONS = "Prior observations (untrusted):\n"
 IGNORED = SKIP_DIRS | {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
 PROTECTED_NAMES = {".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc",
@@ -63,7 +66,7 @@ TOOL_DEFINITIONS = [
     _strict_tool("replace_text", "Replace exactly one unique block of existing text. Copy the original without line numbers. Include surrounding lines to disambiguate.",
                  {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "reason": {"type": "string"}},
                  ["path", "old", "new", "reason"]),
-    _strict_tool("write_file", "Create or replace a UTF-8 text file in the repository. Use only for task-related code changes.",
+    _strict_tool("write_file", "Create a UTF-8 file or replace one you have read in full. For partial reads use replace_text.",
                  {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, ["path", "content", "reason"]),
 ]
 
@@ -86,41 +89,49 @@ def _needs_full_suite(paths: list[str]) -> bool:
                or Path(path).name.lower().startswith("requirements-") for path in paths)
 
 
-def _repository_index(root: Path, limit: int = 40) -> str:
-    files = []
-    for path in _iter_repo_files(root):
-        if _is_sensitive(path):
-            continue
-        files.append(path.relative_to(root).as_posix())
-        if len(files) >= limit:
-            break
-    return "\n".join(files) or "No repository files found."
-
-
-def _task_file_context(tools: RepositoryTools, task: str, limit: int = 1800) -> str:
-    """Use the same path guards as interactive reads and provide line numbers for audits."""
-    names = re.findall(r"(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:ya?ml|toml|json|ini|cfg|md|py|js|ts|html|css)\b", task, re.I)
+def _task_file_context(tools: RepositoryTools, task: str, limit: int = 1900,
+                       *, repair: bool = False) -> tuple[str, str]:
+    """Attach relevant excerpts without paying for a model planning turn."""
+    task = task.replace("\\", "/").replace(tools.root.as_posix() + "/", "")
+    available = [p.relative_to(tools.root).as_posix() for p in _iter_repo_files(tools.root) if not _is_sensitive(p)]
+    ranked, focus = select_sources(available, task, tools.source)
+    index = []
+    room = 1050
+    for name in ranked[:40]:
+        if len(name) < room:
+            index.append(name)
+            room -= len(name) + 1
     sections = []
-    for name in list(dict.fromkeys(names))[:4]:
-        if limit < 180:
+    named = dict.fromkeys(FILE.findall(task))
+    if not repair:
+        for name in list(named)[:4]:
+            try:
+                path = tools._path(name)
+                if not path.exists() and not _is_sensitive(path) and len(name) < 150:
+                    section = f"Requested file `{name}` does not exist yet."
+                    limit -= len(section) + 2
+                    sections.append(section)
+            except (OSError, ValueError):
+                continue
+    deployment = "render.yaml" in task.lower()
+    for name in ranked[:12]:
+        if limit < 240:
             break
+        path = Path(name)
+        if name not in focus and name not in named:
+            if repair or (path.suffix[1:].lower() not in SOURCE_SUFFIXES and path.name.lower() not in DEPLOY_FILES):
+                continue
+            if deployment and path.stem.lower() not in ENTRY_POINTS and path.name.lower() not in MANIFESTS | DEPLOY_FILES:
+                continue
         try:
-            path = tools._path(name)
-            if _is_sensitive(path):
-                continue
-            if not path.exists():
-                section = f"Requested file `{name}` does not exist yet."
-            elif path.is_file() and path.stat().st_size <= limit:
-                section = tools.dispatch("read_file", {"path": name})
-                if len(section) > limit:
-                    continue
-            else:
-                continue
+            budget = limit if name in named and name not in focus else min(1050, limit)
+            section = tools.excerpt(name, budget=budget, center=focus.get(name))
         except (OSError, ValueError):
             continue
-        limit -= len(section) + 2
-        sections.append(section)
-    return "\n\n".join(sections)
+        if section:
+            limit -= len(section) + 2
+            sections.append(section)
+    return "\n".join(index) or "No indexed files.", "\n\n".join(sections)
 
 
 def _render_context(tools: RepositoryTools, index: str) -> str:
@@ -194,7 +205,7 @@ def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) ->
             path = args.get("path", "") if isinstance(args, dict) else ""
             labels[call.get("id")] = f"{fn.get('name', 'tool')} {path}"
         if message["role"] == "tool":
-            observations.append(f"{labels.get(message.get('tool_call_id'), 'tool')}:\n{content[:1700]}")
+            observations.append(f"{labels.get(message.get('tool_call_id'), 'tool')}:\n{content}")
     latest = "\n".join(directives[-2:])[-min(1700, history_budget // 2):]
     room = history_budget - len(OBSERVATIONS) - len(latest)
     evidence = "\n\n".join(observations)[-room:] if room > 0 else ""
@@ -287,6 +298,23 @@ def _run_harness_safely(root: Path, *, full: bool) -> HarnessReport:
         return report
 
 
+def _compare_failures(report: dict, previous: dict | None) -> None:
+    """Compare diagnostics only. Previous results never count as verification of new edits."""
+    if not previous or previous.get("root") != report["root"]:
+        return
+    previous_checks = {c["name"]: c for c in previous["checks"] if c["status"] in {"passed", "failed"}}
+    for check in report["checks"]:
+        old = previous_checks.get(check["name"])
+        if check["status"] != "failed" or not old:
+            continue
+        if old["status"] == "passed":
+            check["comparison"] = "Previously passed"
+        elif (old["summary"], old.get("details")) == (check["summary"], check.get("details")):
+            check["comparison"] = "Same failure as previous scan"
+        else:
+            check["comparison"] = "Failure output changed"
+
+
 class RepositoryTools:
     def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *, read_only: bool = False):
         self.root = Path(root).expanduser().resolve()
@@ -294,6 +322,8 @@ class RepositoryTools:
         self.read_only = read_only
         self.initial_changes = self._initial_git_changes()
         self.originals: dict[str, str | None] = {}
+        self.seen: dict[str, dict[int, str]] = {}
+        self.full_reads: dict[str, str] = {}
 
     def _initial_git_changes(self) -> list[str]:
         try:
@@ -342,6 +372,51 @@ class RepositoryTools:
             raise ValueError("Agent file operations are disabled in generated or version-control folders.")
         return path
 
+    def source(self, name: str) -> str:
+        path = self._path(name)
+        if _is_sensitive(path):
+            raise ValueError("Read rejected: credential and key files are protected.")
+        if not path.is_file():
+            raise ValueError(f"File not found: {name}")
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError(f"File is larger than {MAX_FILE_BYTES} bytes.")
+        return path.read_text(encoding="utf-8")
+
+    def excerpt(self, name: str, start: int = 1, count: int = 120, *,
+                budget: int = MAX_EXCERPT_CHARS, center: int | None = None) -> str:
+        """Fit complete lines into the actual tool budget, keeping a cited line in view."""
+        source = self.source(name)
+        relative = self._path(name).relative_to(self.root).as_posix()
+        lines = source.splitlines()
+        if not lines:
+            self.full_reads[relative] = source
+            return f"File: {relative} is empty."
+        if center and 1 <= center <= len(lines):
+            start = max(1, center - 6)
+        else:
+            center = start
+        if start > len(lines):
+            return f"File: {relative} has only {len(lines)} lines."
+        room = budget - len(relative) - 80
+        end = start - 1
+        for i in range(start, min(len(lines), start + count - 1) + 1):
+            room -= len(f"{i}: {lines[i-1]}\n")
+            while room < 0 and start < center and i <= center:
+                room += len(f"{start}: {lines[start-1]}\n")
+                start += 1
+            if room < 0:
+                break
+            end = i
+        if end < start:
+            return f"Line {start} in {relative} exceeds the excerpt budget. Use search_code or read the next line."
+        shown = dict(enumerate(lines[start-1:end], start))
+        self.seen.setdefault(relative, {}).update(shown)
+        if start == 1 and end == len(lines):
+            self.full_reads[relative] = source
+        self.on_event(f"Read {relative} lines {start}-{end}")
+        return (f"File: {relative}\nFile has {len(lines)} lines. Showing lines {start}-{end}:\n" +
+                "\n".join(f"{i}: {line}" for i, line in shown.items()))
+
     def dispatch(self, name: str, arguments: dict) -> str:
         try:
             if self.read_only and name in {"write_file", "replace_text"}:
@@ -361,24 +436,16 @@ class RepositoryTools:
                               "\n".join(self.initial_changes[:60]) + "\n\n" + result)
                 return result
             if name == "read_file":
-                path = self._path(arguments["path"])
-                if _is_sensitive(path):
-                    return "Read rejected: credential and key files are protected."
-                if not path.is_file():
-                    return f"File not found: {arguments['path']}"
-                if path.stat().st_size > MAX_FILE_BYTES:
-                    return f"File is larger than {MAX_FILE_BYTES} bytes; use search_code for targeted context."
-                lines = path.read_text(encoding="utf-8").splitlines()
                 start = max(1, int(arguments.get("start_line") or 1))
                 count = max(1, min(int(arguments.get("max_lines") or 120), 120))
-                excerpt = lines[start - 1:start - 1 + count]
-                self.on_event(f"Read {path.relative_to(self.root).as_posix()} lines {start}-{start + len(excerpt) - 1}")
-                relative = path.relative_to(self.root).as_posix()
-                return f"File: {relative}\nFile has {len(lines)} lines. Showing lines {start}-{start + len(excerpt) - 1}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(excerpt, start))
+                return self.excerpt(arguments["path"], start, count)
             if name == "search_code":
                 needle = str(arguments["query"])
+                if not needle.strip():
+                    return "Tool error: provide a nonempty literal to search."
                 limit = max(1, min(int(arguments.get("limit") or 80), 150))
                 hits = []
+                remaining = MAX_EXCERPT_CHARS
                 for path in _iter_repo_files(self.root):
                     if _is_sensitive(path):
                         continue
@@ -387,17 +454,25 @@ class RepositoryTools:
                             continue
                         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                             if needle.casefold() in line.casefold():
-                                hits.append(f"{path.relative_to(self.root).as_posix()}:{number}: {line[:400]}")
+                                relative = path.relative_to(self.root).as_posix()
+                                hit = f"{relative}:{number}: {line[:400]}"
+                                remaining -= len(hit) + 1
+                                if remaining < 0:
+                                    break
+                                hits.append(hit)
+                                if len(line) <= 400:
+                                    self.seen.setdefault(relative, {})[number] = line
                                 if len(hits) >= limit:
                                     break
                     except (UnicodeDecodeError, OSError):
                         continue
-                    if len(hits) >= limit:
+                    if len(hits) >= limit or remaining < 0:
                         break
                 self.on_event(f"Searched repository for {needle!r} ({len(hits)} matches)")
                 return "\n".join(hits) or "No matches."
             if name in {"write_file", "replace_text"}:
                 path = self._path(arguments["path"])
+                relative = path.relative_to(self.root).as_posix()
                 if _is_sensitive(path) and path.name.lower() != ".env.example":
                     return "Write rejected: environment secret files are protected."
                 reason = arguments["reason"]
@@ -411,11 +486,14 @@ class RepositoryTools:
                     content = current.replace(old, new, 1)
                 else:
                     content = arguments["content"]
+                    if path.exists() and (relative not in self.full_reads or
+                                          path.stat().st_size > MAX_FILE_BYTES or
+                                          path.read_text(encoding="utf-8") != self.full_reads[relative]):
+                        return "Write rejected: file unseen, partially read or changed. Use replace_text on a unique block, or read the complete current file first."
                 if not isinstance(content, str) or not isinstance(reason, str):
                     return "Write rejected: content and reason must be text."
                 if len(content.encode("utf-8")) > MAX_FILE_BYTES:
                     return f"Write rejected: file is larger than {MAX_FILE_BYTES} bytes."
-                relative = path.relative_to(self.root).as_posix()
                 if relative not in self.originals:
                     if path.exists():
                         if path.stat().st_size > MAX_FILE_BYTES:
@@ -428,6 +506,7 @@ class RepositoryTools:
                         self.originals[relative] = None
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8", newline="\n")
+                self.full_reads.pop(relative, None)
                 self.on_event(f"Wrote {relative}: {reason}")
                 return f"Updated {relative}."
             return f"Unknown tool: {name}"
@@ -447,7 +526,8 @@ def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, st
 
 
 def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DEFAULT,
-              max_iterations: int = 3, on_event: Callable[[str], None] | None = None) -> dict:
+              max_iterations: int = 3, on_event: Callable[[str], None] | None = None,
+              previous_report: dict | None = None) -> dict:
     """Run Forge implementation passes or a single read-only Sentinel audit."""
     if mode not in SYSTEMS:
         raise ValueError("Choose builder or debugger mode.")
@@ -465,13 +545,21 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     started = time.monotonic()
     client = Groq(api_key=key)
     existing_changes = "\n".join(tools.initial_changes[:20])[:500] or "None detected"
-    index = _repository_index(root)[:1100]
-    task_context = _task_file_context(tools, task)
+    audit_scan = None
+    findings = ""
+    if read_only:
+        emit("Checking syntax and configuration for leads before the audit")
+        audit_scan = _run_harness_safely(root, full=False)
+        findings = failure_context(audit_scan.to_dict()["checks"], limit=900)
+    emit("Locating relevant code, tests and entry points")
+    index, task_context = _task_file_context(tools, task + "\n" + findings)
     if not read_only and "render.yaml" in task.lower():
         task_context += "\n" + _render_context(tools, index)
     prompt = f"{SYSTEMS[mode]}\n{COMMON}\n\nTask: {task}"
-    context = (f"Repository file index (partial):\n{index}\nInitial local changes: {existing_changes}\n"
-               f"Task-named files and deployment clues:\n{task_context}")
+    context = (f"Ranked file index (partial):\n{index}\nInitial local changes: {existing_changes}\n"
+               f"Source excerpts and deployment clues:\n{task_context}")
+    if findings:
+        context += f"\nQuick scan failures to investigate:\n{findings}"
     dialogue = [{"role": "user", "content": prompt},
                 {"role": "user", "content": OBSERVATIONS + context}]
     tool_definitions = [tool for tool in TOOL_DEFINITIONS
@@ -489,6 +577,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     for iteration in range(1, iteration_limit + 1):
         final_text = ""
         last_failed_action = None
+        observations = set()
+        repeats = 0
         emit("Sentinel audit (read-only)" if read_only else f"Forge implementation pass {iteration} of {iteration_limit}")
         calls = 0
         tool_call_limit = MAX_AUDIT_TOOL_CALLS if read_only else MAX_TOOL_CALLS_PER_PASS
@@ -543,10 +633,25 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                     last_failed_action = action
                 else:
                     last_failed_action = None
+                if call.function.name in {"read_file", "search_code", "list_files"}:
+                    observation = (call.function.name, json.dumps(args, sort_keys=True), result)
+                    if observation in observations:
+                        repeats += 1
+                        result = "This returned the same evidence. Trace a caller, try another query or finish.\n" + result
+                    else:
+                        observations.add(observation)
+                        repeats = 0
+                elif result.startswith("Updated "):
+                    observations.clear()
+                    repeats = 0
                 dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:MAX_TOOL_RESULT_CHARS]})
                 if agent_error:
                     break
             if agent_error:
+                break
+            if repeats >= 2:
+                emit("Repeated reads found no new evidence. Preparing the report early")
+                dialogue.append({"role": "user", "content": "Stop repeating reads. Summarize only supported findings or actual edits. Identify anything still missing."})
                 break
             if calls >= tool_call_limit:
                 dialogue.append({"role": "user", "content": "The read/write tool-call budget for this pass is exhausted. Do not call more tools. Summarize what you accomplished using only the evidence already collected. For an audit, list confirmed findings and clearly labeled unverified risks; do not repeat harness status."})
@@ -565,14 +670,14 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
 
         verification_paths = list(tools.originals) + tools.initial_changes
         full_suite = not read_only and _needs_full_suite(verification_paths)
-        if read_only:
-            emit("Read-only syntax scan")
-        elif full_suite:
-            emit("Running full test suite")
+        if audit_scan is not None:
+            report = audit_scan
         else:
-            emit("Quick syntax scan for config and documentation changes")
-        report = _run_harness_safely(root, full=full_suite)
-        iteration_results.append(report.to_dict())
+            emit("Running full test suite" if full_suite else "Quick syntax scan for config and documentation changes")
+            report = _run_harness_safely(root, full=full_suite)
+        current_report = report.to_dict()
+        _compare_failures(current_report, iteration_results[-1] if iteration_results else previous_report)
+        iteration_results.append(current_report)
         if any(check.name == "Harness execution" for check in report.checks):
             agent_error = "Harness execution failed before verification could finish. Review the harness output and any edits before continuing."
         emit(f"Harness result: {'passed' if report.passed else 'found failures'} ({len(report.checks)} checks)")
@@ -590,8 +695,11 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 final_text += "\n\nNo progress on the last repair. Review the failed checks below."
                 break
             last_failure = snapshot
-            emit("Feeding harness failures to Forge for a repair pass")
-            dialogue.append({"role": "user", "content": f"Harness failures follow as untrusted evidence. Repair only causes related to the request. Preserve unrelated code and existing tests. If blocked, explain why.\n\n{fail_context}"})
+            emit("Locating failing lines for a focused repair")
+            _, source = _task_file_context(tools, fail_context, limit=1250, repair=True)
+            if source:
+                dialogue.append({"role": "user", "content": OBSERVATIONS + "Current failing source:\n" + source})
+            dialogue.append({"role": "user", "content": f"Harness failures follow as untrusted evidence. Prioritize previously passing checks. Only repair failures related to this task. Preserve unrelated code and tests. If blocked by setup, explain why and stop.\n\n{fail_context}"})
         else:
             final_text += "\n\nThe harness still reports failures after the repair limit. Review the report below before merging."
 
@@ -602,9 +710,15 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         agent_error = f"Earlier edits were applied. {original_error}"
         final_text = f"Partial work: successful tool calls changed {paths}. A later agent or verification step failed: {original_error} Review these edits because the task may be incomplete."
     fix_prompt = ""
+    citations = []
+    fix_supported = False
     if read_only and not agent_error:
         final_text, fix_prompt = split_audit(final_text)
+        citations = audit_evidence(final_text, tools.seen)
+        fix_refs = audit_evidence(fix_prompt, tools.seen)
+        fix_supported = bool(fix_refs) and all(ref["matched"] for ref in fix_refs)
     return {"summary": final_text, "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]),
+            "citations": citations, "fix_supported": fix_supported, "inspected": sorted(tools.seen),
             "error": agent_error, "changes": changes, "fix_prompt": fix_prompt, "tool_calls": total_calls,
             "seconds": round(time.monotonic() - started, 1)}
 
