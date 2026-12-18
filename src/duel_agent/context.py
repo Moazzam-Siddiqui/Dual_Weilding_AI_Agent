@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import posixpath
 import re
 from collections import Counter
 from pathlib import Path
@@ -30,6 +32,9 @@ LOCATION = re.compile(
 def locations(text: str) -> list[tuple[str, int, int]]:
     """Accept relative path:line, GitHub anchors and Python traceback frames."""
     text = re.sub(r"(?<![\w./-])\./", "", text.replace("\\", "/"))
+    # Markdown reports sometimes split a path and its line number into adjacent cells.
+    text = re.sub(r"(?m)(\|[ \t]*[\x60*]*)([\w./-]+\.[\w-]+)[\x60*]*[ \t]*\|[ \t]*[\x60*]*L?(\d+)",
+                  r"\1\2:\3", text)
     return list(dict.fromkeys(
         (name, int(start), int(end or start))
         for name, start, end in LOCATION.findall(text)
@@ -42,6 +47,36 @@ def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]{3,}", words.lower())) - {
         "the", "and", "for", "file", "line", "from", "this", "with", "that", "fix", "add", "src",
     }
+
+
+def _imports(name: str, source: str) -> set[str]:
+    """Resolve common local imports to candidates in the existing file inventory."""
+    parent = posixpath.dirname(name)
+    candidates = set()
+    if name.endswith(".py"):
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError):
+            return candidates
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                modules = [node.module] if node.module else [item.name for item in node.names]
+                roots = [posixpath.join(parent, *[".."] * (node.level - 1))] if node.level else ["", "src", parent]
+            elif isinstance(node, ast.Import):
+                modules, roots = [item.name for item in node.names], ["", "src", parent]
+            else:
+                continue
+            for base in roots:
+                for module in modules:
+                    path = posixpath.normpath(posixpath.join(base, module.replace(".", "/")))
+                    candidates.update((path + ".py", path + "/__init__.py"))
+    else:
+        for ref in re.findall(r"""(?:from\s+|require\(\s*|import\s*)['"](\.{1,2}/[^'"]+)['"]""", source):
+            path = posixpath.normpath(posixpath.join(parent, ref))
+            candidates.add(path)
+            for ext in ("ts", "tsx", "js", "jsx"):
+                candidates.update((f"{path}.{ext}", f"{path}/index.{ext}"))
+    return candidates
 
 
 def select_sources(names: list[str], task: str, load: Callable[[str], str]) -> tuple[list[str], dict[str, int]]:
@@ -77,20 +112,24 @@ def select_sources(names: list[str], task: str, load: Callable[[str], str]) -> t
             score += 22
         elif path.suffix[1:].lower() in SOURCE_SUFFIXES:
             score += 4
-        if "test" in parts and "test" not in words:
-            score -= 3
+        if parts & {"test", "tests", "spec"}:
+            score += 10 if not deploying else -10
+        if base == "readme.md":
+            score += 6
         scores[name] = score
 
     symbols = re.findall(r"\b[A-Za-z_]\w{2,79}\b", task)
     explicit = re.findall(r"\b([a-zA-Z_]\w{2,79})\(", task)
     keys = list(dict.fromkeys(explicit + [s for s in symbols if "_" in s or re.search(r"[a-z][A-Z]", s)]))[:8]
-    if keys:
-        token = re.compile(r"\b(?:" + "|".join(map(re.escape, keys)) + r")\b")
+    routes = re.findall(r"""(?<![\w./])/[a-zA-Z][\w/-]*""", task)[:5]
+    if keys or routes or (words and not deploying):
+        token = re.compile(r"\b(?:" + "|".join(map(re.escape, keys)) + r")\b") if keys else None
         remaining = 2_000_000
-        for name in sorted(scores, key=scores.get, reverse=True)[:160]:
+        scan_types = SOURCE_SUFFIXES if keys else {"py", "js", "ts", "jsx", "tsx", "vue", "html", "htm"}
+        for name in sorted(scores, key=scores.get, reverse=True)[:160 if keys or routes else 12]:
             if remaining <= 0:
                 break
-            if name in focus or Path(name).suffix[1:].lower() not in SOURCE_SUFFIXES:
+            if name in focus or Path(name).suffix[1:].lower() not in scan_types:
                 continue
             try:
                 source = load(name)
@@ -99,12 +138,30 @@ def select_sources(names: list[str], task: str, load: Callable[[str], str]) -> t
             remaining -= len(source)
             best = 0
             for number, line in enumerate(source.splitlines(), 1):
-                if not token.search(line):
+                endpoint = any(f'"{r}"' in line or f"'{r}'" in line for r in routes)
+                route = re.search(r"""(?:\.(?:route|get|post)|fetch)\(\s*['"](/[\w/-]+)['"]""", line)
+                related_route = bool(route and words.intersection(_words(route[1])))
+                if not endpoint and not related_route and not (token and token.search(line)):
                     continue
                 weight = 75 if re.search(r"\b(def|class|function|func|fn|const|interface|type)\s+", line) else 45
+                if endpoint:
+                    weight = 95 if "@" in line or "fetch(" in line else 70
+                elif related_route:
+                    weight = 60
                 if weight > best:
                     best, focus[name] = weight, number
             scores[name] += best
+    if not deploying:
+        seeds = sorted(scores, key=scores.get, reverse=True)[:3]
+        for seed in seeds:
+            if not seed.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
+                continue
+            try:
+                related = _imports(seed, load(seed))
+            except (OSError, ValueError):
+                continue
+            for name in related.intersection(scores):
+                scores[name] = max(scores[name], 18)
     return sorted(scores, key=scores.get, reverse=True), focus
 
 

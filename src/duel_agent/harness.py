@@ -261,6 +261,7 @@ class _HTMLAuditParser(HTMLParser):
         self.ids: set[str] = set()
         self.fragments: list[str] = []
         self.local_assets: list[str] = []
+        self.nav_labels: list[tuple[int, str]] = []
         self.in_title = False
         self.title = ""
         self.h1_count = 0
@@ -286,12 +287,12 @@ class _HTMLAuditParser(HTMLParser):
             self.in_title = True
         elif tag == "h1":
             self.h1_count += 1
-        elif tag == "meta" and values.get("name", "").casefold() == "viewport":
-            self.has_viewport = "width=device-width" in values.get("content", "").casefold()
+        elif tag == "meta" and (values.get("name") or "").casefold() == "viewport":
+            self.has_viewport = "width=device-width" in (values.get("content") or "").casefold()
         elif tag == "img" and "alt" not in values:
             self.errors.append(f"line {line}: image is missing alt text")
-        elif tag == "nav" and not (values.get("aria-label") or values.get("aria-labelledby")):
-            self.errors.append(f"line {line}: navigation landmark needs an accessible name")
+        elif tag == "nav":
+            self.nav_labels.append((line, values.get("aria-label") or values.get("aria-labelledby") or ""))
         if tag == "a" and (values.get("target") or "").casefold() == "_blank":
             rel = set((values.get("rel") or "").casefold().split())
             if not {"noopener", "noreferrer"}.issubset(rel):
@@ -318,9 +319,19 @@ class _HTMLAuditParser(HTMLParser):
             self.title += data.strip()
 
 
-def _check_html(files: list[Path], root: Path, report: HarnessReport) -> None:
+def _check_html(files: list[Path], root: Path, report: HarnessReport, py_files: list[Path]) -> None:
     started = time.monotonic()
     errors: list[str] = []
+    notes: list[str] = []
+    routes = set()
+    if any("templates" in p.relative_to(root).parts for p in files):
+        for source in py_files[:250]:
+            try:
+                if source.stat().st_size <= 300_000:
+                    routes.update(re.findall(r"""(?m)^\s*@[\w.]+\.(?:get|route)\(\s*["'](/[^"']*)["']""",
+                                             source.read_text(encoding="utf-8")))
+            except (OSError, UnicodeError):
+                continue
     for path in files:
         parser = _HTMLAuditParser()
         try:
@@ -330,17 +341,29 @@ def _check_html(files: list[Path], root: Path, report: HarnessReport) -> None:
             errors.append(f"{path.relative_to(root)}: could not parse HTML: {exc}")
             continue
         relative = path.relative_to(root)
+        template = "templates" in relative.parts
         for required, label in ((parser.has_doctype, "HTML doctype"), (parser.has_lang, "html lang"),
                                 (parser.has_viewport, "viewport metadata"), (bool(parser.title), "non-empty title"),
                                 (parser.h1_count == 1, "exactly one h1")):
             if not required:
-                errors.append(f"{relative}: missing or invalid {label}")
+                target = notes if template else errors
+                target.append(f"{relative}: missing or invalid {label}")
         errors.extend(f"{relative}: {error}" for error in parser.errors)
+        if len(parser.nav_labels) > 1:
+            notes.extend(f"{relative}: line {line}: distinguish multiple navigation landmarks with names"
+                         for line, label in parser.nav_labels if not label)
         errors.extend(f"{relative}: fragment #{fragment} has no matching id" for fragment in parser.fragments if fragment not in parser.ids)
         for asset in parser.local_assets:
             if not asset:
                 continue
-            asset_path = (path.parent / asset).resolve()
+            if template and ("{{" in asset or "{%" in asset or asset in routes):
+                continue
+            if asset.startswith("/"):
+                asset_path = (root / asset.lstrip("/")).resolve()
+                if asset_path.is_dir():
+                    asset_path = (asset_path / "index.html").resolve()
+            else:
+                asset_path = (path.parent / asset).resolve()
             if root not in asset_path.parents and asset_path != root:
                 errors.append(f"{relative}: local asset path escapes the repository: {asset}")
             elif not asset_path.is_file():
@@ -348,6 +371,10 @@ def _check_html(files: list[Path], root: Path, report: HarnessReport) -> None:
     report.checks.append(Check("HTML structure", "failed" if errors else "passed",
                                f"Found {len(errors)} markup/accessibility issue(s) across {len(files)} HTML files." if errors else f"Checked {len(files)} HTML files, landmarks, IDs, and local links.",
                                "\n".join(errors), time.monotonic() - started))
+    if notes:
+        report.checks.append(Check("Template markup", "warning",
+                                   f"Review {len(notes)} document-level suggestion(s) in the rendered pages.",
+                                   "\n".join(notes)))
 
 
 def _check_css(files: list[Path], root: Path, report: HarnessReport) -> None:
@@ -437,7 +464,7 @@ def run_harness(workspace: str | Path, *, full: bool = True) -> HarnessReport:
         test_jobs = []
 
     if html_files:
-        _check_html(html_files, root, report)
+        _check_html(html_files, root, report, py_files)
     if css_files:
         _check_css(css_files, root, report)
     if js_files:

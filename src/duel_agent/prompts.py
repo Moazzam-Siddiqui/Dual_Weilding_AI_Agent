@@ -11,6 +11,8 @@ REPORT_GOALS = {
     "builder": """Summarize the actual changes in the recorded diff, their paths and any remaining risk.
 If the diff is empty, say that no changes were recorded. Do not claim a commit or deployment.""",
     "debugger": """Report only bugs supported by inspected path:line evidence, ordered by severity.
+Use a short heading per issue and cite exact locations like src/file.py:42 inline, never in separate columns.
+Respect preconditions. Distinguish missing fields from explicit null values and predictions from observed results.
 Include trigger, expected and actual behavior, cause, minimal fix and regression check.
 If evidence is insufficient, identify the missing evidence and label risks as unverified.
 Only for a confirmed bug, finish with a line containing FORGE_FIX: followed by a short repair request
@@ -53,7 +55,14 @@ exact path:line used in the finding. Include the
 trigger, expected behavior, minimal change and regression check. Omit the handoff when nothing is confirmed.""",
 }
 
-AUDIT_TASK = "Audit the main user flow for reproducible defects. Prioritize data loss, crashes and incorrect results."
+AUDIT_TASK = (
+    "Independently investigate the main user flows for reproducible errors. Follow inputs across files, "
+    "including frontend calls and backend handlers. Check nulls, empty data, boundaries, error responses "
+    "and partial updates. Verify supplied leads against the code. Group repeated causes and use exact "
+    "path:line references. For each defect give a concrete regression test with input and expected result. "
+    "Distinguish predicted behavior from executed tests. Skip cosmetic advice. Report directly when the "
+    "provided evidence suffices, otherwise inspect the missing source."
+)
 
 PRESETS = {
     "builder": {
@@ -89,6 +98,14 @@ def repair_request(evidence: str) -> str:
     return ("Verify the following evidence against the current code. Fix the confirmed cause with the smallest "
             "change, preserve unrelated work and use existing regression checks where available. "
             "Keep all existing checks enabled.\n\nReported evidence:\n" + evidence.strip())
+
+
+def case_request(case: dict) -> str:
+    """Keep a single proposed regression and its source references together."""
+    refs = ", ".join(f"{path}:{line}" for path, lines in case["lines"].items() for line in reversed(lines))
+    return (repair_request("\n".join([case["title"], refs, case["risk"], case["test"]])) +
+            "\nPreserve the existing endpoint and successful behavior. "
+            "Change only " + ", ".join(case["lines"]) + ".")
 
 
 def audit_request(task: str, report: str, fix_prompt: str = "") -> str:

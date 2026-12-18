@@ -21,7 +21,7 @@ from duel_agent.github import (
     connect_github_repo, get_github_token, get_local_checkout_changes,
 )
 from duel_agent.harness import run_harness
-from duel_agent.prompts import AUDIT_TASK, PRESETS, audit_request, failure_context, repair_request, write_scope
+from duel_agent.prompts import AUDIT_TASK, PRESETS, audit_request, case_request, failure_context, repair_request, write_scope
 
 st.set_page_config(page_title="Dual Weilding · Code workbench", page_icon="⚡", layout="wide")
 state = st.session_state
@@ -257,8 +257,10 @@ def run_workflow(mode: str, task: str, model: str, passes: int) -> None:
                 progress.update(label=event[:130])
                 progress.text(event)
 
+        cases = state.get("debugger_result", {}).get("regression_cases", [])
+        selected = next((case for case in cases if builder and task == case_request(case)), None)
         result = run_agent(mode, task, root, model=model, max_iterations=passes, on_event=log,
-                           previous_report=state.get("latest_report"))
+                           previous_report=state.get("latest_report"), regression_case=selected)
         result.update(events=events, task=task)
         state[mode + "_result"] = result
         state.latest_report = result["iterations"][-1]
@@ -371,6 +373,24 @@ def show_report(mode: str, result: dict) -> None:
             st.markdown(result["summary"])
         if result.get("review_note"):
             st.caption(result["review_note"])
+        if not builder and result["task"] == AUDIT_TASK:
+            suites = [c["name"] for c in latest["checks"] if " tests" in c["name"].lower()]
+            if suites:
+                st.caption("Test suites detected · " + ", ".join(dict.fromkeys(suites)) +
+                           ". Use Harness → Full suite on a trusted repository to run available tests.")
+            else:
+                st.caption("No supported automated test suite was detected. This audit uses source and configuration checks.")
+        if not builder and (cases := result.get("regression_cases")):
+            with st.expander(f"Suggested regression tests · {len(cases)}", expanded=True):
+                st.caption("These cases come from static source inspection. Sentinel did not run the app or send requests.")
+                for i, case in enumerate(cases, 1):
+                    st.text(f"{i}. {case['title']}")
+                    st.write(case["risk"])
+                    st.write(case["test"])
+                    refs = ", ".join(f"{path}:{line}" for path, lines in case["lines"].items() for line in lines)
+                    st.code(refs, language="text", wrap_lines=True)
+                    st.button("Review this case in Forge", key=f"case_forge_{i}", on_click=open_draft,
+                              args=("Forge", case_request(case)))
         if builder or not result["error"]:
             show_sources(result, builder)
         if not builder and not result["error"]:
@@ -436,7 +456,7 @@ def agent_panel(mode: str) -> None:
                 st.button("Restore previous prompt", key=key + "_restore", on_click=open_draft,
                           args=(label, state[key + "_undo"]))
             if not builder:
-                st.caption("Leave the prompt blank to audit the main user flow.")
+                st.caption("Leave blank and click Run Sentinel to find likely bugs and suggest regression tests automatically.")
             with st.expander("Run settings"):
                 state.setdefault(mode + "_model", MODEL_DEFAULT)
                 model = st.text_input("Groq model", key=mode + "_model")

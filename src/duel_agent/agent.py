@@ -17,7 +17,8 @@ from .context import (
     DEPLOY_FILES, ENTRY_POINTS, FILE, MANIFESTS, SOURCE_SUFFIXES,
     audit_evidence, missing_windows, select_sources,
 )
-from .prompts import COMMON, REPORT_GOALS, REPORT_ONLY, SYSTEMS, failure_context, split_audit, write_scope
+from .flows import case_cleared, flow_context, inspect_flows
+from .prompts import AUDIT_TASK, COMMON, REPORT_GOALS, REPORT_ONLY, SYSTEMS, case_request, failure_context, split_audit, write_scope
 from .harness import Check, HarnessReport, SKIP_DIRS, run_harness
 from .trace import trace_symbol
 
@@ -120,7 +121,7 @@ def _task_file_context(tools: RepositoryTools, task: str, limit: int = 1900,
             except (OSError, ValueError):
                 continue
     deployment = "render.yaml" in task.lower()
-    for name in ranked[:12]:
+    for name in ranked[:5]:
         if limit < 240:
             break
         path = Path(name)
@@ -233,14 +234,18 @@ def _request_messages(dialogue: list[dict]) -> list[dict]:
 def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None]):
     attempts = [(model, 0.1), (model, 0.0), (FALLBACK_MODEL, 0.0)]
     max_output_tokens = 2_000
+    throttled = False
     read_only = not any(tool.get("function", {}).get("name") == "write_file" for tool in tools)
     for index, (attempt_model, temperature) in enumerate(attempts):
+        if throttled and attempt_model == model:
+            continue
         _compact_dialogue(dialogue, MAX_DIALOGUE_CHARS if index == 0 else 6_000)
         if index:
             continuation = ("Retry the same read-only audit with concise, valid JSON tool calls. Do not modify files." if read_only else
                             "Retry the same implementation task with concise, valid JSON tool calls and small focused file changes.")
-            dialogue.append({"role": "user", "content": f"The prior request exceeded the model limit or its tool-call format was rejected. {continuation}"})
-            emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
+            if not throttled:
+                dialogue.append({"role": "user", "content": f"The prior request exceeded the model limit or its tool-call format was rejected. {continuation}"})
+                emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
         try:
             params = {"model": attempt_model, "messages": _request_messages(dialogue), "tools": tools,
                       "tool_choice": "auto", "parallel_tool_calls": False,
@@ -250,9 +255,18 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
                 params.update(include_reasoning=False, reasoning_effort="low" if temperature == 0.0 or focused_config else "medium")
             return client.chat.completions.create(**params)
         except Exception as exc:
+            if getattr(exc, "status_code", None) == 429:
+                if attempt_model == FALLBACK_MODEL:
+                    raise ToolCallGenerationError("Groq is rate limited. The draft and any successful edits are preserved.") from exc
+                throttled = True
+                _compact_dialogue(dialogue, 3800)
+                emit(f"Groq is rate limited. Switching to {FALLBACK_MODEL}")
+                continue
             parse_failure = _is_tool_parse_failure(exc)
             token_limit = _is_token_limit_error(exc)
             if not parse_failure and not token_limit:
+                if (getattr(exc, "status_code", 0) or 0) >= 500 and index < len(attempts) - 1:
+                    continue
                 raise
             if index == len(attempts) - 1:
                 message = ("Groq's token limit was reached even after reducing repository context. "
@@ -284,7 +298,8 @@ def _report_text(client: Groq, model: str, mode: str, record: str) -> str:
     return text
 
 
-def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools, report: dict) -> str:
+def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools, report: dict,
+                    *, evidence: str = "") -> str:
     """Build a bounded evidence record from actual reads and edits, independent of dialogue compaction."""
     mode = "debugger" if tools.read_only else "builder"
     changes = tools.changes() if not tools.read_only else []
@@ -296,7 +311,11 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
             sections.append("Failed checks:\n" + failures)
         if not tools.read_only:
             sections.append("Recorded edits: " + (", ".join(c["path"] for c in changes) or "none"))
-        if changes:
+        if evidence:
+            # Keep related server and client lines together even when the model changes.
+            sections.append("Static investigation. Review each candidate against its cited lines. "
+                            "Do not claim the proposed tests were run. Cite exact path:line strings.\n" + evidence)
+        elif changes:
             per_file = budget // len(changes)
             sections.extend(change["diff"][:per_file] for change in changes)
         elif tools.seen:
@@ -304,8 +323,15 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
             sections.append("Inspected source excerpts:")
             for path in paths:
                 lines = tools.seen[path]
-                excerpt = "\n".join(f"{i}: {lines[i]}" for i in sorted(lines))
-                sections.append(f"File: {path}\n" + excerpt[:budget // len(paths)])
+                # Retain the most recently inspected lines instead of always keeping file headers.
+                excerpt = []
+                room = budget // len(paths)
+                for i in reversed(lines):
+                    line = f"{i}: {lines[i]}"
+                    if len(line) <= room:
+                        excerpt.append((i, line))
+                        room -= len(line) + 1
+                sections.append(f"File: {path}\n" + "\n".join(s for _, s in sorted(excerpt)))
         else:
             sections.append("No source lines were inspected.")
         try:
@@ -653,13 +679,16 @@ def _review_citations(client: Groq, model: str, task: str, draft: str, tools: Re
 
 def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DEFAULT,
               max_iterations: int = 3, on_event: Callable[[str], None] | None = None,
-              previous_report: dict | None = None) -> dict:
+              previous_report: dict | None = None, regression_case: dict | None = None) -> dict:
     """Run Forge implementation passes or a single read-only Sentinel audit."""
     if mode not in SYSTEMS:
         raise ValueError("Choose builder or debugger mode.")
     key = get_api_key()
     if not key:
         raise RuntimeError("Groq API key not found. Set GROQ_API_KEYY or GROQ_API_KEY in your environment/.env file.")
+    automatic = mode == "debugger" and task.strip() in {"", AUDIT_TASK}
+    if automatic:
+        task = AUDIT_TASK
     if not task.strip():
         raise ValueError("Describe the coding task first.")
     root = Path(workspace).expanduser().resolve()
@@ -669,17 +698,39 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     read_only = mode == "debugger"
     scope = () if read_only else write_scope(task)
     tools = RepositoryTools(root, emit, read_only=read_only, allowed_paths=scope)
+    if read_only or not regression_case or task.strip() != case_request(regression_case):
+        regression_case = None
     started = time.monotonic()
     client = Groq(api_key=key)
+    # The agent manages fallbacks. SDK retries would sleep on every rate-limited tool step.
+    client.max_retries = 0
     existing_changes = "\n".join(tools.initial_changes[:20])[:500] or "None detected"
     audit_scan = None
     findings = ""
+    cases = []
+    evidence = ""
     if read_only:
         emit("Checking syntax and configuration for leads before the audit")
         audit_scan = _run_harness_safely(root, full=False)
         findings = failure_context(audit_scan.to_dict()["checks"], limit=900)
-    emit("Locating relevant code, tests and entry points")
-    index, task_context = _task_file_context(tools, task + "\n" + findings)
+        if automatic:
+            emit("Tracing request handlers, browser calls and error paths")
+            names = (p.relative_to(root).as_posix() for p in _iter_repo_files(root) if not _is_sensitive(p))
+            cases = inspect_flows(names, tools.source)
+            evidence = flow_context(cases, tools.source, tools.seen)
+            if previous_report and previous_report.get("root") == str(root) and previous_report.get("mode") == "full":
+                prior = failure_context(previous_report["checks"], limit=650)
+                if prior and prior != findings:
+                    findings += "\nPrevious full suite (may be stale):\n" + prior
+            if cases:
+                emit(f"Located {len(cases)} candidate regression cases for review")
+    if evidence:
+        if findings:
+            evidence += "\nOther check output (verify against the current checkout):\n" + findings
+        index, task_context = "", ""
+    else:
+        emit("Locating relevant code, tests and entry points")
+        index, task_context = _task_file_context(tools, task + "\n" + findings)
     if not read_only and "render.yaml" in task.lower():
         task_context += "\n" + _render_context(tools, index)
     prompt = f"{SYSTEMS[mode]}\n{COMMON}\n\nTask: {task}"
@@ -689,7 +740,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     context = (f"Ranked file index (partial):\n{index}\nInitial local changes: {existing_changes}\n"
                f"Source excerpts and deployment clues:\n{task_context}")
     if findings:
-        context += f"\nQuick scan failures to investigate:\n{findings}"
+        context += f"\nCheck failures to investigate:\n{findings}"
     dialogue = [{"role": "user", "content": prompt},
                 {"role": "user", "content": OBSERVATIONS + context}]
     tool_definitions = [tool for tool in TOOL_DEFINITIONS
@@ -701,7 +752,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     agent_error = ""
     stop_note = ""
     iteration_limit = 1 if read_only else max(1, min(max_iterations, 4))
-    workflow = ("Map relevant files, inspect runtime and deployment behavior, confirm evidence, then report prioritized debug actions."
+    workflow = ("Trace application behavior and report supported defects with regression cases."
                 if read_only else "Inspect relevant files, make the requested focused change, run appropriate checks, and show the diff for review.")
     emit(f"Workflow: {workflow}")
 
@@ -715,6 +766,9 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         emit("Sentinel audit (read-only)" if read_only else f"Forge implementation pass {iteration} of {iteration_limit}")
         calls = 0
         tool_call_limit = MAX_AUDIT_TOOL_CALLS if read_only else MAX_TOOL_CALLS_PER_PASS
+        if evidence:
+            emit("Reviewing linked source lines without repeating repository searches")
+            tool_call_limit = 0
         while calls < tool_call_limit:
             try:
                 response = _create_completion(client, model, dialogue, tool_definitions, emit)
@@ -793,6 +847,12 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                     break
             if agent_error:
                 break
+            if (regression_case and iteration == 1 and result.startswith("Updated ")
+                    and tools.changes() and case_cleared(regression_case, tools.source)):
+                emit("The selected source pattern is gone. Running verification")
+                final_text = ("Updated " + ", ".join(tools.originals) + ". The selected source pattern is no longer "
+                              "present. Confirm the behavior with this regression test:\n\n" + regression_case["test"])
+                break
             if repeats >= 2:
                 emit("Repeated reads found no new evidence. Preparing the report early")
                 break
@@ -804,6 +864,10 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         else:
             emit("Running full test suite" if full_suite else "Quick syntax scan for config and documentation changes")
             report = _run_harness_safely(root, full=full_suite)
+        if regression_case and not case_cleared(regression_case, tools.source):
+            report.checks.append(Check("Selected regression case", "failed",
+                                       "The source pattern remains or the original route could not be verified.",
+                                       case_request(regression_case)))
         current_report = report.to_dict()
         _compare_failures(current_report, iteration_results[-1] if iteration_results else previous_report)
         iteration_results.append(current_report)
@@ -835,9 +899,13 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
 
     # A report is needed only after the last pass. Intermediate failures go straight to repair.
     local_summary = False
+    if regression_case and not agent_error and any(
+            c["name"] == "Selected regression case" and c["status"] == "failed" for c in iteration_results[-1]["checks"]):
+        agent_error = "Forge could not verify the selected repair. Review the original route and regression case."
+        final_text = agent_error
     if not final_text.strip() and not agent_error:
         emit("Preparing evidence-based audit summary" if read_only else "Preparing implementation summary")
-        final_text = _create_summary(client, model, task, tools, iteration_results[-1])
+        final_text = _create_summary(client, model, task, tools, iteration_results[-1], evidence=evidence)
         if not final_text:
             local_summary = True
             emit("Groq returned no usable report. Showing local results")
@@ -862,6 +930,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     return {"summary": final_text, "review_note": review_note, "local_summary": local_summary,
             "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]),
             "citations": citations, "fix_supported": fix_supported, "inspected": sorted(tools.seen), "traces": tools.traces,
+            "regression_cases": cases,
             "error": agent_error, "changes": changes, "fix_prompt": fix_prompt, "tool_calls": total_calls,
             "seconds": round(time.monotonic() - started, 1)}
 

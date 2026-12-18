@@ -69,6 +69,14 @@ Forge allows up to four passes of ten tool calls each. Sentinel has one pass of 
 
 Both agents rank files locally before contacting Groq. Paste a location such as `src/orders.py:143`, a Python traceback, or a function name such as `calculateTotal()` to focus the initial excerpts. The ranking considers entry points, manifests, task terms and symbol matches. Local symbol lookup is bounded to the first 160 ranked candidates and about two million characters. Follow-up searches can inspect other files. Repeated identical reads trigger an early summary.
 
+### Run Sentinel without a prompt
+
+Leave the investigation box empty and click **Run Sentinel**. The audit checks syntax, identifies available test suites and looks for reproducible failures. It can use failures from the previous full suite on the same checkout as leads. It does not import project modules, launch a web server or execute project tests. Use **Harness → Full suite** for test execution on trusted projects.
+
+For Flask-style applications, Sentinel looks for unchecked string operations on JSON fields and browser requests that parse JSON after a redirect to HTML. It checks up to 200 eligible files or about three million characters. When it finds these patterns, it sends the related source lines together for a focused review. Otherwise it uses the general repository investigation loop. These are static checks with limited coverage. A clean result cannot rule out runtime bugs.
+
+**Suggested regression tests** lists candidate triggers and expected outcomes. **Review this case in Forge** opens a scoped draft. Run Forge to apply the repair and recheck the pattern. Disappearance of the pattern is a static signal. Confirm the behavior with the proposed regression test. Template metadata suggestions appear as warnings. Literal Flask routes and dynamic template expressions are excluded from missing-file checks, while missing static assets still fail verification.
+
 For cross-file bugs, try **Trace discount_rate through its callers and tests. Explain why exactly ten items receive no discount.** Both agents can use `trace_symbol` to group likely definitions, calls, imports and tests. Python tracing uses the syntax tree and follows direct import aliases. Other languages use text patterns. Results are candidates, especially when names overlap. Each lookup inspects up to 600 eligible files or roughly six million characters. Expand **Definitions, callers and tests** to review the matches.
 
 Sentinel runs a quick scan first and uses failing checks as investigation leads. It compares report citations with the numbered source lines supplied during the audit. A match confirms the location was inspected. Reproducing the behavior is still necessary to establish the cause. Missing or unmatched references are flagged for review.
