@@ -39,8 +39,8 @@ Local runs continue to use `.env`; Render uses its environment variable. See [Re
 
 ## Live demo walkthrough
 
-1. Connect a public demo repository. Open **Checkout details** to see the folder and any pending changes. The header shows whether credentials are configured. GitHub confirms write access when you push.
-2. Choose **Harness → Quick scan**. A failure expands automatically. Select **Investigate in Sentinel** to carry its output into the audit prompt. Alternatively choose **Sentinel → Startup failure** and enter a symptom.
+1. Paste a public GitHub repository link. **Run Forge**, **Run Sentinel** and **Run Harness** connect it automatically. Use **Connect repo** to preview the checkout first. Open **Checkout details** to see the folder and any pending changes.
+2. Choose **Harness → Quick scan** and click **Run Harness**. A failure expands automatically. Select **Investigate in Sentinel** to carry its output into the audit prompt. Alternatively choose **Sentinel → Startup failure** and enter a symptom.
 3. Run Sentinel and expand **Source evidence**. Compare the diagnosis with the numbered lines Sentinel read. **Open audit in Forge** copies the original investigation request, all findings and any suggested repair into one editable draft. **Send fix only** is available when the repair cites lines Sentinel inspected.
 4. Review the request and click **Run Forge**. Follow the file activity, then show the elapsed time, tool calls, patch and verification. **Run checks again** retries the same verification level without calling Groq. **Prepare Forge repair** drafts a new request from the failures.
 5. Review the diff and the target branch. Edit the proposed message and click **Commit to GitHub** when ready. A failed verification, stale file contents, missing credentials or unrelated edits block publishing. You can download the patch instead.

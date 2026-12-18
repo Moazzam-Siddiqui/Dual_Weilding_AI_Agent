@@ -62,14 +62,32 @@ def open_draft(view: str, prompt: str) -> None:
     state.workflow = view
 
 
-def connect() -> dict | None:
+def request_run(mode: str) -> None:
+    # Streamlit executes callbacks before rendering the repository selector.
+    state.requested_run = mode
+
+
+def agent_blocker(mode: str) -> str:
+    if not groq_ready:
+        return "Set GROQ_API_KEYY in .env or the service environment to run agents. Harness works without it."
+    if not state.get(mode + "_model", MODEL_DEFAULT).strip():
+        return "Enter a Groq model under Run settings."
+    if mode == "builder" and not state.get("builder_task", "").strip():
+        return "Describe a change above or select a preset to run Forge."
+    return ""
+
+
+def connect(requested_run: str | None) -> dict | None:
     repo = state.get("github_repo")
-    with st.form("connect_repository"):
+    with st.container(border=True):
         col, action = st.columns([4, 1], vertical_alignment="bottom")
-        url = col.text_input("GitHub repository", key="github_url", placeholder="https://github.com/owner/repository")
-        clicked = action.form_submit_button("Connect repo", type="primary", use_container_width=True)
-    if clicked:
+        url = col.text_input("GitHub repository", key="github_url", placeholder="https://github.com/owner/repository").strip()
+        clicked = action.button("Connect repo", key="connect_repo", use_container_width=True)
+    current = repo and url == state.get("connected_url") and Path(repo["workspace"]).is_dir()
+    if clicked or (requested_run and not current):
         try:
+            if not url:
+                raise GitHubRepoError("Paste a GitHub repository link above, then click Run.")
             cache = None
             if os.getenv("RENDER"):
                 if "checkout_cache" not in state:
@@ -81,14 +99,18 @@ def connect() -> dict | None:
             if not same and repo:
                 for key in ("builder_result", "debugger_result", "standalone_report", "builder_task", "debugger_task",
                             "builder_task_undo", "debugger_task_undo", "latest_report", "commit_title"):
-                    state.pop(key, None)
+                    if key != f"{requested_run}_task":
+                        state.pop(key, None)
             state.github_repo = repo = connected
+            state.connected_url = url
             if repo["action"] == "kept_existing_checkout":
                 st.warning("Git could not fast-forward this checkout. Review the branch before editing.")
         except (GitHubRepoError, OSError) as exc:
             st.error(str(exc))
-            if repo:
-                st.warning(f"Still connected to {repo['owner']}/{repo['repo']}.")
+            return None
+    elif not current:
+        st.caption("Run connects the GitHub link above automatically. Use Connect repo to preview the checkout first.")
+        return None
     if repo:
         col, link = st.columns([4, 1], vertical_alignment="center")
         col.markdown(f"**{repo['owner']} / {repo['repo']}** &nbsp; · &nbsp; `{repo['branch_name']}` &nbsp; · &nbsp; `{repo['commit']}`")
@@ -104,8 +126,6 @@ def connect() -> dict | None:
                         st.code(patch[:40000], language="diff")
                 except GitHubRepoError as exc:
                     st.warning(str(exc))
-    else:
-        st.caption("Connect a public repository or a GitHub branch link to get started.")
     return repo
 
 
@@ -158,7 +178,7 @@ def recheck(result: dict) -> None:
 
 
 def commit_panel() -> None:
-    result = state.get("builder_result", {})
+    result = state.get("builder_result", {}) if repo else {}
     paths = result.get("commit_paths", [])
     published = result.get("commit_result", {})
     finished = published.get("status") in {"pushed", "local_only"}
@@ -422,11 +442,14 @@ def agent_panel(mode: str) -> None:
                 model = st.text_input("Groq model", key=mode + "_model")
                 state.setdefault("passes", 3)
                 passes = st.slider("Maximum passes including the initial edit", 1, 4, key="passes") if builder else 1
-            clicked = st.button("Run " + label, type="primary", key=mode + "_run", use_container_width=True,
-                                disabled=not (repo and get_api_key() and model.strip() and (task.strip() or not builder)))
-            if not get_api_key():
-                st.warning("Set GROQ_API_KEYY in .env or the service environment to enable agents.")
-            if clicked:
+            st.button("Run " + label, type="primary", key=mode + "_run", use_container_width=True,
+                      on_click=request_run, args=(mode,))
+            if blocker := agent_blocker(mode):
+                if requested_run == mode or not groq_ready:
+                    st.warning(blocker)
+                else:
+                    st.caption(blocker)
+            elif requested_run == mode and repo:
                 try:
                     run_workflow(mode, task.strip() or AUDIT_TASK, model.strip(), passes)
                 except (RuntimeError, OSError, ValueError) as exc:
@@ -440,11 +463,11 @@ def agent_panel(mode: str) -> None:
                 st.caption("Sentinel has read-only tools. It can inspect code and run a quick scan.")
                 st.markdown("**01** &nbsp; Trace the symptom\n\n**02** &nbsp; Locate file and line evidence\n\n**03** &nbsp; Propose a fix and a regression check")
                 st.caption("Review the recommendation before sending it to Forge.")
-        if report := state.get("latest_report"):
+        if repo and (report := state.get("latest_report")):
             with st.container(border=True):
                 st.markdown("**Latest checks**")
                 st.caption(("Quick scan" if report["mode"] == "quick" else "Full suite") + " · " + checks_summary(report))
-    if result := state.get(mode + "_result"):
+    if repo and (result := state.get(mode + "_result")):
         show_report(mode, result)
 
 
@@ -454,7 +477,9 @@ def harness_panel() -> None:
         full = level == "Full suite"
         st.caption("Runs syntax checks and discovered test commands on this host. Use trusted repositories." if full else
                    "Checks source and configuration without running project tests. No Groq key required.")
-        if st.button("Run " + level.lower(), type="primary", disabled=not repo, use_container_width=True):
+        st.button("Run Harness", type="primary", key="harness_run", use_container_width=True,
+                  on_click=request_run, args=("harness",))
+        if requested_run == "harness" and repo:
             try:
                 started = time.monotonic()
                 with st.spinner("Running checks…"):
@@ -464,7 +489,7 @@ def harness_panel() -> None:
                 refresh_checkout()
             except (OSError, ValueError, RuntimeError) as exc:
                 st.error(f"Checks stopped. {exc}")
-    if saved := state.get("standalone_report"):
+    if repo and (saved := state.get("standalone_report")):
         report, markdown, elapsed = saved
         with st.container(border=True):
             st.markdown(f"#### Check results · {elapsed:.1f}s")
@@ -472,7 +497,7 @@ def harness_panel() -> None:
             st.download_button("Download report", markdown, "harness-report.md", mime="text/markdown")
 
 
-groq_ready = bool(get_api_key())
+groq_ready = bool((get_api_key() or "").strip())
 github_ready = bool(get_github_token())
 st.markdown(f"""<div class="dw-head">
   <div class="dw-brand"><svg width="38" height="38" viewBox="0 0 40 40" aria-hidden="true">
@@ -488,7 +513,9 @@ for draft_key in ("builder_task", "debugger_task", "builder_model", "debugger_mo
     if draft_key in state:
         state[draft_key] = state[draft_key]
 
-repo = connect()
+requested_run = state.pop("requested_run", None)
+blocked = requested_run in ("builder", "debugger") and agent_blocker(requested_run)
+repo = connect(None if blocked else requested_run)
 view = st.radio("Workflow", list(VIEWS), key="workflow", horizontal=True, label_visibility="collapsed")
 banner(view)
 if view == "Harness":
