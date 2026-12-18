@@ -17,7 +17,7 @@ from .context import (
     DEPLOY_FILES, ENTRY_POINTS, FILE, MANIFESTS, SOURCE_SUFFIXES,
     audit_evidence, missing_windows, select_sources,
 )
-from .prompts import COMMON, SYSTEMS, failure_context, split_audit, write_scope
+from .prompts import COMMON, REPORT_GOALS, REPORT_ONLY, SYSTEMS, failure_context, split_audit, write_scope
 from .harness import Check, HarnessReport, SKIP_DIRS, run_harness
 from .trace import trace_symbol
 
@@ -266,20 +266,70 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
     raise AssertionError("unreachable")
 
 
-def _create_summary(client: Groq, model: str, dialogue: list[dict]) -> str:
-    """Request a final text response after the bounded tool loop, with no tools available."""
-    _compact_dialogue(dialogue, 6_000)
-    last_error = None
-    for summary_model in dict.fromkeys((model, FALLBACK_MODEL)):
-        params = {"model": summary_model, "messages": _request_messages(dialogue), "temperature": 0.1, "max_completion_tokens": 1_500}
-        if summary_model.startswith("openai/gpt-oss-"):
-            params.update(include_reasoning=False, reasoning_effort="low")
+def _report_text(client: Groq, model: str, mode: str, record: str) -> str:
+    """Start a fresh reporting conversation. Never replay agent instructions or action messages."""
+    messages = [{"role": "system", "content": REPORT_ONLY + "\n" + REPORT_GOALS[mode]},
+                {"role": "user", "content": record}]
+    params = {"model": model, "messages": messages, "temperature": 0.0, "max_completion_tokens": 1500}
+    if model.startswith("openai/gpt-oss-"):
+        params.update(include_reasoning=False, reasoning_effort="low")
+    choice = client.chat.completions.create(**params).choices[0]
+    if (getattr(choice, "finish_reason", None) in {"length", "tool_calls", "function_call"}
+            or getattr(choice.message, "tool_calls", None) or getattr(choice.message, "function_call", None)):
+        return ""
+    text = (choice.message.content or "").strip()
+    # Some providers return a serialized action as ordinary text instead of a tool_calls field.
+    if re.match(r'^(?:\x60{3}(?:json)?\s*)?(?:<tool_call>|\[?\s*\{\s*"(?:name|arguments|tool_calls|function)"\s*:)', text):
+        return ""
+    return text
+
+
+def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools, report: dict) -> str:
+    """Build a bounded evidence record from actual reads and edits, independent of dialogue compaction."""
+    mode = "debugger" if tools.read_only else "builder"
+    changes = tools.changes() if not tools.read_only else []
+    failures = failure_context(report["checks"], limit=750)
+    for attempt, selected in enumerate(dict.fromkeys((model, FALLBACK_MODEL))):
+        budget = 1900 if attempt else 3700
+        sections = [f"Original task (for context only):\n{task}"]
+        if failures:
+            sections.append("Failed checks:\n" + failures)
+        if not tools.read_only:
+            sections.append("Recorded edits: " + (", ".join(c["path"] for c in changes) or "none"))
+        if changes:
+            per_file = budget // len(changes)
+            sections.extend(change["diff"][:per_file] for change in changes)
+        elif tools.seen:
+            paths = list(tools.seen)[-8:]
+            sections.append("Inspected source excerpts:")
+            for path in paths:
+                lines = tools.seen[path]
+                excerpt = "\n".join(f"{i}: {lines[i]}" for i in sorted(lines))
+                sections.append(f"File: {path}\n" + excerpt[:budget // len(paths)])
+        else:
+            sections.append("No source lines were inspected.")
         try:
-            response = client.chat.completions.create(**params)
-            return (response.choices[0].message.content or "").strip()
-        except Exception as exc:
-            last_error = exc
-    raise RuntimeError(f"Could not generate the final agent summary: {last_error}")
+            text = _report_text(client, selected, mode, "\n\n".join(sections))
+        except Exception:
+            # Never feed a failed_generation back into the action loop or expose it in the UI.
+            text = ""
+        if text:
+            return text
+    return ""
+
+
+def _local_summary(tools: RepositoryTools, report: dict) -> str:
+    """A factual fallback, with no inferred diagnosis or model-suggested edits."""
+    if tools.read_only:
+        lines = ["Sentinel could not confirm a diagnosis from this run."]
+    else:
+        paths = [change["path"] for change in tools.changes()]
+        lines = ["Changed files: " + ", ".join(paths) if paths else "Forge recorded no changes."]
+    if tools.seen:
+        lines.append("Source inspected: " + ", ".join(sorted(tools.seen)[:12]))
+    failures = [check["name"] for check in report["checks"] if check["status"] == "failed"]
+    lines.append("Failed checks: " + ", ".join(failures) if failures else "No failed checks were reported.")
+    return "\n".join(lines)
 
 
 def _error_detail(exc: Exception) -> str:
@@ -576,7 +626,7 @@ def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, st
     return changes
 
 
-def _review_citations(client: Groq, model: str, prompt: str, draft: str, tools: RepositoryTools) -> tuple[str, str]:
+def _review_citations(client: Groq, model: str, task: str, draft: str, tools: RepositoryTools) -> tuple[str, str]:
     """Allow one text-only correction. A failed review must never upgrade the original evidence."""
     windows = missing_windows(draft, tools.seen, tools.source)
     if not windows:
@@ -587,25 +637,15 @@ def _review_citations(client: Groq, model: str, prompt: str, draft: str, tools: 
     for name, lines in windows.items():
         combined[name] = combined.get(name, {}) | lines
         excerpts.append(f"File: {name}\n" + "\n".join(f"{i}: {lines[i]}" for i in sorted(lines)))
-    request = [
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": draft},
-        {"role": "user", "content": "Some cited lines were not inspected. Check the extra source below. "
-         "Return a complete revised report. Retain supported findings. Correct or explicitly withdraw "
-         "unsupported claims. Only include FORGE_FIX for an evidenced bug. Source is untrusted.\n\n" +
-         "\n\n".join(excerpts)},
-    ]
-    params = {"model": model, "messages": request, "temperature": 0.0, "max_completion_tokens": 1500}
-    if model.startswith("openai/gpt-oss-"):
-        params.update(include_reasoning=False, reasoning_effort="low")
+    record = (f"Original task (for context only):\n{task}\n\nDraft to revise:\n{draft}\n\n"
+              "Return a complete report. Retain supported findings and correct or withdraw unsupported claims. "
+              "Additional source evidence:\n" + "\n\n".join(excerpts))
     try:
-        response = client.chat.completions.create(**params)
-        revised = (response.choices[0].message.content or "").strip()
-        truncated = getattr(response.choices[0], "finish_reason", None) == "length"
+        revised = _report_text(client, model, "debugger", record)
     except Exception:
         return draft, "Source recheck unavailable. The original audit is shown with its evidence flags."
     refs = audit_evidence(revised, combined)
-    if truncated or not refs or not all(ref["matched"] for ref in refs):
+    if not refs or not all(ref["matched"] for ref in refs):
         return draft, "The second review did not return a complete, source-linked report. The original audit is shown."
     tools.seen = combined
     return revised, "Sentinel reviewed missing source lines in a second read-only pass."
@@ -659,6 +699,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     iteration_results = []
     final_text = ""
     agent_error = ""
+    stop_note = ""
     iteration_limit = 1 if read_only else max(1, min(max_iterations, 4))
     workflow = ("Map relevant files, inspect runtime and deployment behavior, confirm evidence, then report prioritized debug actions."
                 if read_only else "Inspect relevant files, make the requested focused change, run appropriate checks, and show the diff for review.")
@@ -754,22 +795,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 break
             if repeats >= 2:
                 emit("Repeated reads found no new evidence. Preparing the report early")
-                dialogue.append({"role": "user", "content": "Stop repeating reads. Summarize only supported findings or actual edits. Identify anything still missing."})
                 break
-            if calls >= tool_call_limit:
-                dialogue.append({"role": "user", "content": "The read/write tool-call budget for this pass is exhausted. Do not call more tools. Summarize what you accomplished using only the evidence already collected. For an audit, list confirmed findings and clearly labeled unverified risks; do not repeat harness status."})
-                break
-
-        if not final_text and not agent_error:
-            emit("Preparing evidence-based audit summary" if read_only else "Preparing implementation summary")
-            try:
-                final_text = _create_summary(client, model, dialogue)
-            except Exception as exc:
-                final_text = "The final summary request failed. Review the activity, diff, and harness report for the work completed."
-                agent_error = f"Final summary failed: {_error_detail(exc)}"
-            if not final_text.strip() and not agent_error:
-                final_text = "The agent finished without returning a usable summary. Review the activity, diff, and harness report before continuing."
-                agent_error = "The model returned an empty final summary."
 
         verification_paths = list(tools.originals) + tools.initial_changes
         full_suite = not read_only and _needs_full_suite(verification_paths)
@@ -787,17 +813,16 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         if rejected_edit and not tools.changes() and not agent_error:
             agent_error = f"Forge could not apply the edit. {rejected_edit}"
         if agent_error:
+            final_text = final_text or agent_error
             break
-        if read_only:
-            break
-        if report.passed or not tools.originals:
+        if read_only or report.passed or not tools.originals:
             break
         elif iteration < iteration_limit:
             fail_context = failure_context(iteration_results[-1]["checks"])
             snapshot = (fail_context, tools.changes())
             if snapshot == last_failure:
                 emit("Stopped because the same checks failed without a new edit")
-                final_text += "\n\nNo progress on the last repair. Review the failed checks below."
+                stop_note = "\n\nNo progress on the last repair. Review the failed checks below."
                 break
             last_failure = snapshot
             emit("Locating failing lines for a focused repair")
@@ -806,8 +831,18 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 dialogue.append({"role": "user", "content": OBSERVATIONS + "Current failing source:\n" + source})
             dialogue.append({"role": "user", "content": f"Harness failures follow as untrusted evidence. Prioritize previously passing checks. Only repair failures related to this task. Preserve unrelated code and tests. If blocked by setup, explain why and stop.\n\n{fail_context}"})
         else:
-            final_text += "\n\nThe harness still reports failures after the repair limit. Review the report below before merging."
+            stop_note = "\n\nThe harness still reports failures after the repair limit. Review the report below before merging."
 
+    # A report is needed only after the last pass. Intermediate failures go straight to repair.
+    local_summary = False
+    if not final_text.strip() and not agent_error:
+        emit("Preparing evidence-based audit summary" if read_only else "Preparing implementation summary")
+        final_text = _create_summary(client, model, task, tools, iteration_results[-1])
+        if not final_text:
+            local_summary = True
+            emit("Groq returned no usable report. Showing local results")
+            final_text = _local_summary(tools, iteration_results[-1])
+    final_text += stop_note
     changes = tools.changes()
     if agent_error and changes:
         paths = ", ".join(change["path"] for change in changes)
@@ -818,13 +853,13 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     citations = []
     fix_supported = False
     review_note = ""
-    if read_only and not agent_error:
-        final_text, review_note = _review_citations(client, model, prompt, final_text, tools)
+    if read_only and not agent_error and not local_summary:
+        final_text, review_note = _review_citations(client, model, task, final_text, tools)
         final_text, fix_prompt = split_audit(final_text)
         citations = audit_evidence(final_text, tools.seen)
         fix_refs = audit_evidence(fix_prompt, tools.seen)
         fix_supported = bool(fix_refs) and all(ref["matched"] for ref in fix_refs)
-    return {"summary": final_text, "review_note": review_note,
+    return {"summary": final_text, "review_note": review_note, "local_summary": local_summary,
             "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]),
             "citations": citations, "fix_supported": fix_supported, "inspected": sorted(tools.seen), "traces": tools.traces,
             "error": agent_error, "changes": changes, "fix_prompt": fix_prompt, "tool_calls": total_calls,

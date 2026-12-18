@@ -344,7 +344,10 @@ def show_report(mode: str, result: dict) -> None:
             st.info("No pending Forge changes. Review the summary for missing context.")
         else:
             st.caption(checks_summary(latest))
-        if result["summary"] != result["error"]:
+        if result.get("local_summary"):
+            st.warning("Groq could not produce a final report. These local results show what ran. Review them before continuing.")
+            st.text(result["summary"])
+        elif result["summary"] != result["error"]:
             st.markdown(result["summary"])
         if result.get("review_note"):
             st.caption(result["review_note"])

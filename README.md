@@ -75,6 +75,8 @@ Sentinel runs a quick scan first and uses failing checks as investigation leads.
 
 When a citation points to available lines outside Sentinel's original excerpts, it can make one extra text-only Groq request to reconsider the findings. If that request fails or returns unresolved citations, the original audit and its evidence flags remain visible.
 
+If the agent reaches its action limit without a summary, the app finishes verification and any repair passes first. It then sends a separate text-only request with the original task and a bounded selection of source lines, changes or failed checks. If Groq cannot produce a usable report, a labeled local summary shows recorded activity and verification results. This fallback cannot execute a generated action or override a failed check.
+
 To limit Forge's edits, add a separate sentence such as **Change only prices.py.** or **Only edit src/api.ts and tests/api.spec.ts.** The editor displays the recognized list before the run. Both write tools enforce the list across repair passes. Use simple repository-relative paths and check the displayed list. Free-form scope descriptions may be treated as ordinary instructions. This restriction covers Forge's tools. Project tests still run with host permissions.
 
 Forge receives a short diff read back from disk after each write. An ambiguous block replacement returns possible line numbers for inspection. If the model tries to finish after a rejected edit with no changes, Forge gives it one opportunity to recover or explain the blocker.

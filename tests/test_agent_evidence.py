@@ -100,6 +100,84 @@ class AgentEvidenceTests(unittest.TestCase):
         self.assertEqual(agent._review_citations(client, "model", "Audit", draft, self.tools), (draft, ""))
         client.chat.completions.create.assert_not_called()
 
+    def run_to_summary(self, mode, *summary_responses, edit=None):
+        self.write("app.py", "value = 0\n")
+        self.client = Mock()
+        reads = [response(name="read_file", path="app.py") for _ in range(3)]
+        actions = [edit] if edit else []
+        self.client.chat.completions.create.side_effect = [*actions, *reads, *summary_responses]
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=self.client):
+            return agent.run_agent(mode, "Check _get_user_data in app.py", self.root, max_iterations=1)
+
+    def test_summary_retries_without_replaying_actions_or_failed_generation(self):
+        rejection = RuntimeError("400 tool_use_failed: Tool choice is none, but model called a tool. "
+                                 'failed_generation: {"name":"repo_browser.search","arguments":{"path":"app.py"}}')
+        result = self.run_to_summary("debugger", rejection, response("Insufficient evidence in app.py:1."))
+        self.assertFalse(result["error"])
+        self.assertFalse(result["local_summary"])
+        self.assertEqual(result["tool_calls"], 3)
+        self.assertTrue(result["citations"][0]["matched"])
+        reports = self.client.chat.completions.create.call_args_list[3:]
+        self.assertEqual([call.kwargs["model"] for call in reports], [agent.MODEL_DEFAULT, agent.FALLBACK_MODEL])
+        for call in reports:
+            params = call.kwargs
+            self.assertNotIn("tools", params)
+            self.assertNotIn("tool_choice", params)
+            messages = params["messages"]
+            self.assertEqual([m["role"] for m in messages], ["system", "user"])
+            self.assertIn("_get_user_data", messages[1]["content"])
+            self.assertIn("1: value = 0", messages[1]["content"])
+            for forbidden in ("repo_browser.search", "tool_call_id", "trace_symbol", "Make one valid tool call"):
+                self.assertNotIn(forbidden, str(messages))
+
+    def test_two_rejected_summaries_preserve_forge_diff_and_verification(self):
+        edit = response(name="replace_text", path="app.py", old="value = 0", new="value = 1", reason="adjust")
+        error = RuntimeError("400 tool_use_failed: Tool choice is none, but model called a tool")
+        result = self.run_to_summary("builder", error, error, edit=edit)
+        self.assertTrue(result["local_summary"])
+        self.assertTrue(result["passed"])
+        self.assertFalse(result["error"])
+        self.assertIn("app.py", result["summary"])
+        self.assertIn("+value = 1", result["changes"][0]["diff"])
+        self.assertTrue(result["iterations"][-1]["passed"])
+        self.assertIn("+value = 1", self.client.chat.completions.create.call_args.kwargs["messages"][-1]["content"])
+
+    def test_summary_never_executes_or_publishes_returned_actions(self):
+        action = response(name="write_file", path="unexpected.py", content="oops", reason="unexpected")
+        serialized = response('{"name": "repo_browser.search", "arguments": {"query":"_get_user_data"}}')
+        result = self.run_to_summary("debugger", action, serialized)
+        self.assertTrue(result["local_summary"])
+        self.assertFalse(result["error"])
+        self.assertFalse(result["fix_prompt"])
+        self.assertFalse(result["changes"])
+        self.assertNotIn("repo_browser", result["summary"])
+        self.assertFalse((self.root / "unexpected.py").exists())
+        self.assertEqual(self.client.chat.completions.create.call_count, 5)
+
+    def test_local_summary_keeps_failed_verification_visible(self):
+        edit = response(name="replace_text", path="app.py", old="value = 0", new="value = (", reason="invalid")
+        result = self.run_to_summary("builder", response(""), response(None), edit=edit)
+        self.assertTrue(result["local_summary"])
+        self.assertFalse(result["passed"])
+        self.assertIn("Python syntax", result["summary"])
+
+    def test_repair_runs_before_final_reporting(self):
+        self.write("app.py", "value = 0\n")
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            response(name="replace_text", path="app.py", old="value = 0", new="value = (", reason="first edit"),
+            response(name="replace_text", path="app.py", old="value = (", new="value = 1", reason="repair"),
+            response("Updated app.py."),
+        ]
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client), \
+                patch.object(agent, "MAX_TOOL_CALLS_PER_PASS", 1):
+            result = agent.run_agent("builder", "Change value in app.py", self.root, max_iterations=2)
+        self.assertEqual([r["passed"] for r in result["iterations"]], [False, True])
+        self.assertEqual(["tools" in c.kwargs for c in client.chat.completions.create.call_args_list],
+                         [True, True, False])
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["summary"], "Updated app.py.")
+
     def test_markdown_handoff_preserves_unicode_line_ranges(self):
         text = "High risk at prices.py:1\u20112\n\n**FORGE_FIX:**\nprices.py:2 change the comparison"
         report, fix = agent.split_audit(text)
