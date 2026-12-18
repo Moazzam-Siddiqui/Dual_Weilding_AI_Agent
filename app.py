@@ -21,7 +21,7 @@ from duel_agent.github import (
     connect_github_repo, get_github_token, get_local_checkout_changes,
 )
 from duel_agent.harness import run_harness
-from duel_agent.prompts import AUDIT_TASK, PRESETS, audit_request, failure_context, repair_request
+from duel_agent.prompts import AUDIT_TASK, PRESETS, audit_request, failure_context, repair_request, write_scope
 
 st.set_page_config(page_title="Dual Weilding · Code workbench", page_icon="⚡", layout="wide")
 state = st.session_state
@@ -287,6 +287,13 @@ def show_checks(report: dict, key: str, *, handoff: bool = True) -> None:
 def show_sources(result: dict, builder: bool) -> None:
     files = result.get("inspected", [])
     citations = result.get("citations", [])
+    if traces := result.get("traces"):
+        with st.expander(f"Definitions, callers and tests · {len(traces)} symbol lookups"):
+            st.caption("Candidate matches at the time of each lookup. Different functions can share a name.")
+            for trace in traces:
+                st.text(trace["label"])
+                if trace["rows"]:
+                    st.code("\n".join(trace["rows"]), language="text", wrap_lines=True)
     if builder:
         if files:
             with st.expander(f"Source files inspected · {len(files)}"):
@@ -339,6 +346,8 @@ def show_report(mode: str, result: dict) -> None:
             st.caption(checks_summary(latest))
         if result["summary"] != result["error"]:
             st.markdown(result["summary"])
+        if result.get("review_note"):
+            st.caption(result["review_note"])
         if builder or not result["error"]:
             show_sources(result, builder)
         if not builder and not result["error"]:
@@ -398,6 +407,8 @@ def agent_panel(mode: str) -> None:
                                 "Paste an error or describe what happened and what you expected. Leave blank for a repository audit."))
             if task:
                 st.caption(f"{len(task):,} characters")
+            if builder and (scope := write_scope(task)):
+                st.info("Forge can edit only " + ", ".join(scope) + ". Other files are read-only for Forge.")
             if state.get(key + "_undo"):
                 st.button("Restore previous prompt", key=key + "_restore", on_click=open_draft,
                           args=(label, state[key + "_undo"]))

@@ -23,7 +23,7 @@ FILE = re.compile(
 )
 LOCATION = re.compile(
     r"""(?<![\w./-])((?:[\w.-]+/)*[\w.-]+)[\x60'"]?(?::(?:L)?|#L|(?:,| at)?\s+line\s+)(\d{1,8})"""
-    r"(?:[-–]L?(\d{1,8}))?\b", re.I
+    r"(?:[ \t]*[-\u2010-\u2015\u2212][ \t]*L?(\d{1,8}))?\b", re.I
 )
 
 
@@ -118,3 +118,31 @@ def audit_evidence(text: str, seen: dict[str, dict[int, str]]) -> list[dict]:
         snippet = "\n".join(f"{i}: {lines[i]}" for i in range(start, min(end, start + 5) + 1)) if matched else ""
         rows.append({"location": label, "matched": matched, "snippet": snippet})
     return rows
+
+
+def missing_windows(draft: str, seen: dict[str, dict[int, str]], load: Callable[[str], str],
+                    budget: int = 1650) -> dict[str, dict[int, str]]:
+    """Fetch only missing citations, using the same guarded loader as repository reads."""
+    windows: dict[str, dict[int, str]] = {}
+    for name, start, end in locations(draft)[:10]:
+        if not 0 < start <= end or end - start >= 12:
+            continue
+        known = seen.get(name, {}) | windows.get(name, {})
+        if all(i in known for i in range(start, end + 1)):
+            continue
+        try:
+            lines = load(name).splitlines()
+        except (OSError, ValueError):
+            continue
+        if end > len(lines):
+            continue
+        for radius in (3, 1, 0):
+            window = {i: lines[i - 1] for i in range(max(1, start - radius), min(len(lines), end + radius) + 1)}
+            size = len(name) + 10 + sum(len(line) + 10 for line in window.values())
+            if size <= budget:
+                windows.setdefault(name, {}).update(window)
+                budget -= size
+                break
+        if budget < 100 or len(windows) >= 3:
+            break
+    return windows

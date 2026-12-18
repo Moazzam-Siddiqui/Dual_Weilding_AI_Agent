@@ -69,7 +69,15 @@ Forge allows up to four passes of ten tool calls each. Sentinel has one pass of 
 
 Both agents rank files locally before contacting Groq. Paste a location such as `src/orders.py:143`, a Python traceback, or a function name such as `calculateTotal()` to focus the initial excerpts. The ranking considers entry points, manifests, task terms and symbol matches. Local symbol lookup is bounded to the first 160 ranked candidates and about two million characters. Follow-up searches can inspect other files. Repeated identical reads trigger an early summary.
 
+For cross-file bugs, try **Trace discount_rate through its callers and tests. Explain why exactly ten items receive no discount.** Both agents can use `trace_symbol` to group likely definitions, calls, imports and tests. Python tracing uses the syntax tree and follows direct import aliases. Other languages use text patterns. Results are candidates, especially when names overlap. Each lookup inspects up to 600 eligible files or roughly six million characters. Expand **Definitions, callers and tests** to review the matches.
+
 Sentinel runs a quick scan first and uses failing checks as investigation leads. It compares report citations with the numbered source lines supplied during the audit. A match confirms the location was inspected. Reproducing the behavior is still necessary to establish the cause. Missing or unmatched references are flagged for review.
+
+When a citation points to available lines outside Sentinel's original excerpts, it can make one extra text-only Groq request to reconsider the findings. If that request fails or returns unresolved citations, the original audit and its evidence flags remain visible.
+
+To limit Forge's edits, add a separate sentence such as **Change only prices.py.** or **Only edit src/api.ts and tests/api.spec.ts.** The editor displays the recognized list before the run. Both write tools enforce the list across repair passes. Use simple repository-relative paths and check the displayed list. Free-form scope descriptions may be treated as ordinary instructions. This restriction covers Forge's tools. Project tests still run with host permissions.
+
+Forge receives a short diff read back from disk after each write. An ambiguous block replacement returns possible line numbers for inspection. If the model tries to finish after a rejected edit with no changes, Forge gives it one opportunity to recover or explain the blocker.
 
 Forge requires a complete read of the current file in one excerpt before replacing it wholesale. Larger files use unique block edits. Configuration and documentation changes get a quick scan. Source edits trigger the full suite. If a previous report is available for this checkout, Forge compares failure output and prioritizes checks that previously passed. It loads fresh source around reported failure locations for the next repair pass. Every failed check still blocks publishing. If a model or harness call fails after an edit, Forge returns the touched-file diff and marks the result incomplete.
 
