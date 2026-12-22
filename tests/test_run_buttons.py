@@ -99,6 +99,18 @@ class RunButtonTests(unittest.TestCase):
         self.click_run("builder", "Run Forge")
         self.assertEqual(self.agent.call_args.args[:2], ("builder", fix))
 
+    def test_research_depth_follows_the_audit_to_forge(self):
+        self.assertEqual(self.app.radio(key="research_depth").value, "Expanded")
+        self.app.radio(key="workflow").set_value("Sentinel").run()
+        self.app.radio(key="research_depth").set_value("Deep")
+        self.app.text_input(key="github_url").set_value(self.url)
+        self.click_run("debugger", "Run Sentinel")
+        self.assertEqual(self.agent.call_args.kwargs["research_depth"], "Deep")
+        self.app.button(key="handoff").click().run()
+        self.assertEqual(self.app.radio(key="research_depth").value, "Deep")
+        self.click_run("builder", "Run Forge")
+        self.assertEqual(self.agent.call_args.kwargs["research_depth"], "Deep")
+
     def test_harness_runs_both_levels_without_groq(self):
         self.key.return_value = None
         self.app.radio(key="workflow").set_value("Harness").run()

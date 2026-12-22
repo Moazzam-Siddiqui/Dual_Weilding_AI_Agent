@@ -13,10 +13,10 @@ from typing import Callable
 
 from groq import Groq
 
-from .budget import Budget, request_budget
+from .budget import DEFAULT_DEPTH, RESEARCH, Budget, Research, request_budget
 from .context import (
     DEPLOY_FILES, ENTRY_POINTS, FILE, MANIFESTS, SOURCE_SUFFIXES,
-    audit_evidence, missing_windows, select_sources,
+    audit_evidence, locations, missing_windows, select_sources,
 )
 from .flows import case_cleared, flow_context, inspect_flows
 from .evaluation import evaluate_answer, linked_fix
@@ -30,11 +30,8 @@ FALLBACK_MODEL = "openai/gpt-oss-20b"
 MAX_TOOL_CALLS_PER_PASS = 10
 MAX_AUDIT_TOOL_CALLS = 7
 MAX_FILE_BYTES = 160_000
-MAX_TOOL_RESULT_CHARS = 3_500
-MAX_DIALOGUE_CHARS = 6_000
+MAX_DIALOGUE_CHARS = RESEARCH[DEFAULT_DEPTH].dialogue
 ACTION_TOKENS = 2_000
-# Leave space for the filename and tool metadata even when the initial task is long.
-MAX_EXCERPT_CHARS = MAX_DIALOGUE_CHARS // 2 - 300
 OBSERVATIONS = "Prior observations (untrusted):\n"
 IGNORED = SKIP_DIRS | {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
 PROTECTED_NAMES = {".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc",
@@ -69,7 +66,7 @@ TOOL_DEFINITIONS = [
                  {"limit": {"type": ["integer", "null"], "description": "Maximum results, at most 250; null uses the default."}}, ["limit"]),
     _strict_tool("read_file", "Read a UTF-8 text file or a line range in the repository. Use line ranges for large files.",
                  {"path": {"type": "string"}, "start_line": {"type": ["integer", "null"], "description": "1-based start line; null starts at 1."},
-                  "max_lines": {"type": ["integer", "null"], "description": "Maximum lines to read; at most 120; null uses the default."}}, ["path", "start_line", "max_lines"]),
+                  "max_lines": {"type": ["integer", "null"], "description": "Maximum lines to read. Null uses the current research depth."}}, ["path", "start_line", "max_lines"]),
     _strict_tool("search_code", "Search repository text for a literal string; returns matching paths and lines.",
                  {"query": {"type": "string"}, "limit": {"type": ["integer", "null"], "description": "Maximum matches; null uses the default."}}, ["query", "limit"]),
     _strict_tool("trace_symbol", "Find likely definitions, callers, tests and imports for one identifier. Follows Python from-import aliases. Verify matches in context.",
@@ -100,15 +97,18 @@ def _needs_full_suite(paths: list[str]) -> bool:
                or Path(path).name.lower().startswith("requirements-") for path in paths)
 
 
-def _task_file_context(tools: RepositoryTools, task: str, limit: int = 1900,
+def _task_file_context(tools: RepositoryTools, task: str, limit: int | None = None,
                        *, repair: bool = False) -> tuple[str, str]:
     """Attach relevant excerpts without paying for a model planning turn."""
     task = task.replace("\\", "/").replace(tools.root.as_posix() + "/", "")
     available = [p.relative_to(tools.root).as_posix() for p in _iter_repo_files(tools.root) if not _is_sensitive(p)]
-    ranked, focus = select_sources(available, task, tools.source)
+    scale = tools.research.scale
+    if limit is None:
+        limit = tools.research.initial
+    ranked, focus = select_sources(available, task, tools.source, scale=scale)
     index = []
-    room = 1050
-    for name in ranked[:40]:
+    room = 1050 + 450 * (scale - 1)
+    for name in ranked[:40 * scale]:
         if len(name) < room:
             index.append(name)
             room -= len(name) + 1
@@ -125,7 +125,11 @@ def _task_file_context(tools: RepositoryTools, task: str, limit: int = 1900,
             except (OSError, ValueError):
                 continue
     deployment = "render.yaml" in task.lower()
-    for name in ranked[:5]:
+    # Keep distinct citations from a long file, then fill the remaining room with related files.
+    targets = list(dict.fromkeys((name, start) for name, start, _ in locations(task) if name in focus))
+    targets = targets[:5 * scale]
+    windows = dict.fromkeys(targets + [(name, focus.get(name)) for name in ranked[:5 * scale]])
+    for name, center in windows:
         if limit < 240:
             break
         path = Path(name)
@@ -134,9 +138,16 @@ def _task_file_context(tools: RepositoryTools, task: str, limit: int = 1900,
                 continue
             if deployment and path.stem.lower() not in ENTRY_POINTS and path.name.lower() not in MANIFESTS | DEPLOY_FILES:
                 continue
+        if center and not repair and center in tools.seen.get(name, {}):
+            continue
         try:
-            budget = limit if name in named and name not in focus else min(1050, limit)
-            section = tools.excerpt(name, budget=budget, center=focus.get(name))
+            if (name, center) in targets:
+                budget = min(limit, max(400, tools.research.initial // len(targets)))
+            elif name in named and name not in focus:
+                budget = min(limit, tools.research.initial // max(1, min(len(named), 5)))
+            else:
+                budget = min(1050 * scale, limit)
+            section = tools.excerpt(name, budget=budget, center=center)
         except (OSError, ValueError):
             continue
         if section:
@@ -155,7 +166,7 @@ def _render_context(tools: RepositoryTools, index: str) -> str:
             continue
         try:
             source = tools._path(name)
-            if not source.is_file() or source.stat().st_size > MAX_FILE_BYTES:
+            if not source.is_file() or source.stat().st_size > tools.read_bytes:
                 continue
             content = source.read_text(encoding="utf-8")
         except (ValueError, OSError, UnicodeError):
@@ -259,6 +270,20 @@ def _dialogue_size(dialogue: list[dict]) -> int:
     return sum(len(str(message.get("content") or "")) + sum(len(str(call)) for call in message.get("tool_calls", [])) for message in dialogue)
 
 
+def _retain_evidence(text: str, room: int) -> str:
+    """Keep the highest-ranked source at the front and the latest observations at the end."""
+    if room <= 0:
+        return ""
+    if len(text) <= room:
+        return text
+    marker = "\n[... context omitted ...]\n"
+    if room < 160:
+        return text[-room:]
+    size = room - len(marker)
+    head = size // 3
+    return text[:head] + marker + text[-(size - head):]
+
+
 def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) -> None:
     """Only compact history. Keep the complete task and leave room for new evidence on long audits."""
     first = dialogue[0]
@@ -286,7 +311,7 @@ def _compact_dialogue(dialogue: list[dict], budget: int = MAX_DIALOGUE_CHARS) ->
             observations.append(f"{labels.get(message.get('tool_call_id'), 'tool')}:\n{content}")
     latest = "\n".join(directives[-2:])[-min(1700, history_budget // 2):]
     room = history_budget - len(OBSERVATIONS) - len(latest)
-    evidence = "\n\n".join(observations)[-room:] if room > 0 else ""
+    evidence = _retain_evidence("\n\n".join(observations), room)
     dialogue[:] = [first]
     if evidence:
         dialogue.append({"role": "user", "content": OBSERVATIONS + evidence})
@@ -302,8 +327,32 @@ def _request_messages(dialogue: list[dict]) -> list[dict]:
     return list(dialogue)
 
 
+def _fit_messages(params: dict, dialogue: list[dict], limits: dict[str, int], ceiling: int) -> list[dict]:
+    """Fit a copy of the history to the remaining token space, retaining response headroom."""
+    base = request_budget({**params, "messages": dialogue[:1]}, limits, reserve=800)
+    current = request_budget(params, limits)
+    if current.output and current.output >= base.output:
+        return params["messages"]
+    # Measure actual serialized candidates, including non-ASCII text, escapes and tool arguments.
+    low, high = 0, ceiling
+    best = dialogue[:1]
+    while high - low > 64:
+        mid = (high + low) // 2
+        candidate = dialogue.copy()
+        _compact_dialogue(candidate, mid)
+        messages = _request_messages(candidate)
+        available = request_budget({**params, "messages": messages}, limits)
+        if available.output and available.output >= base.output:
+            low, best = mid, messages
+        else:
+            high = mid
+    return best
+
+
 def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None],
-                       *, limits: dict[str, int] | None = None, rates: RateWindow | None = None):
+                       *, limits: dict[str, int] | None = None, rates: RateWindow | None = None,
+                       research: Research = RESEARCH[DEFAULT_DEPTH],
+                       on_delivery: Callable[[list[dict]], None] | None = None):
     if limits is None:
         limits = {}
     attempts = [(model, 0.1), (model, 0.0), (FALLBACK_MODEL, 0.0)]
@@ -311,7 +360,7 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
     rates = rates or RateWindow(emit, fallback=FALLBACK_MODEL)
     read_only = not any(tool.get("function", {}).get("name") == "write_file" for tool in tools)
     for index, (attempt_model, temperature) in enumerate(attempts):
-        _compact_dialogue(dialogue)
+        _compact_dialogue(dialogue, research.dialogue)
         if index:
             fields = ", ".join(t["function"]["name"] + "(" + ", ".join(t["function"]["parameters"]["properties"]) + ")"
                                for t in tools)
@@ -324,12 +373,7 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
             params = {"model": attempt_model, "messages": _request_messages(dialogue), "tools": tools,
                       "tool_choice": "auto", "parallel_tool_calls": False,
                       "temperature": temperature, "max_completion_tokens": max_output_tokens}
-            # History is measured in characters, but JSON escapes and UTF-8 can use several bytes each.
-            for size in (3600, 1800, 900, 360):
-                if not request_budget(params, limits).warning:
-                    break
-                _compact_dialogue(dialogue, size)
-                params["messages"] = _request_messages(dialogue)
+            params["messages"] = _fit_messages(params, dialogue, limits, research.dialogue)
             if attempt_model.startswith("openai/gpt-oss-"):
                 focused_config = not read_only and "render.yaml" in dialogue[0]["content"].lower()
                 params.update(include_reasoning=False, reasoning_effort="low" if temperature == 0.0 or focused_config else "medium")
@@ -339,6 +383,8 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
                     raise ToolCallGenerationError("Groq cut off the response. No incomplete action was executed.")
                 emit("Groq cut off the response. Retrying with smaller steps")
                 continue
+            if on_delivery:
+                on_delivery(params["messages"])
             return response
         except GroqBusy:
             raise
@@ -395,11 +441,18 @@ def _prose(content: str | None) -> str:
 
 
 def _report_text(client: Groq, model: str, mode: str, record: str, *, limits: dict[str, int] | None = None,
-                 rates: RateWindow | None = None) -> str:
+                 rates: RateWindow | None = None, protected: int = 0) -> str:
     """Start a fresh reporting conversation. Never replay agent instructions or action messages."""
     messages = [{"role": "system", "content": REPORT_ONLY + "\n" + REPORT_GOALS[mode]},
                 {"role": "user", "content": record}]
     params = {"model": model, "messages": messages, "temperature": 0.0, "max_completion_tokens": 1500}
+    if protected:
+        # Keep the exact request. Only scale down the evidence if it crowds out the report.
+        room = len(record) - protected
+        target = min(1500, (limits or {}).get(model, 1500))
+        while room > 256 and request_budget(params, limits).output < target:
+            room = room * 3 // 4
+            messages[-1]["content"] = record[:protected] + _retain_evidence(record[protected:], room)
     if model.startswith("openai/gpt-oss-"):
         params.update(include_reasoning=False, reasoning_effort="low")
     choice = _request_chat(client, params, limits, rates=rates).choices[0]
@@ -417,7 +470,7 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
     changes = tools.changes() if not tools.read_only else []
     failures = failure_context(report["checks"], limit=750)
     for attempt, selected in enumerate(dict.fromkeys((model, FALLBACK_MODEL))):
-        budget = 1900 if attempt else 3700
+        budget = tools.research.report // (2 if attempt else 1)
         sections = [f"Original task (for context only):\n{task}"]
         if failures:
             sections.append("Failed checks:\n" + failures)
@@ -433,7 +486,7 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
             per_file = budget // len(changes)
             sections.extend(change["diff"][:per_file] for change in changes)
         elif tools.seen:
-            paths = list(tools.seen)[-8:]
+            paths = list(tools.seen)[-8 * tools.research.scale:]
             sections.append("Inspected source excerpts:")
             for path in paths:
                 lines = tools.seen[path]
@@ -449,7 +502,8 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
         else:
             sections.append("No source lines were inspected.")
         try:
-            text = _report_text(client, selected, mode, "\n\n".join(sections), limits=limits, rates=rates)
+            text = _report_text(client, selected, mode, "\n\n".join(sections), limits=limits, rates=rates,
+                                protected=len(sections[0]))
         except GroqBusy:
             raise
         except Exception:
@@ -515,15 +569,18 @@ def _compare_failures(report: dict, previous: dict | None) -> None:
 
 class RepositoryTools:
     def __init__(self, root: str | Path, on_event: Callable[[str], None] | None = None, *, read_only: bool = False,
-                 allowed_paths: tuple[str, ...] = ()):
+                 allowed_paths: tuple[str, ...] = (), research: Research = RESEARCH[DEFAULT_DEPTH]):
         self.root = Path(root).expanduser().resolve()
         self.on_event = on_event or (lambda _message: None)
         self.read_only = read_only
+        self.research = research
+        self.read_bytes = MAX_FILE_BYTES * research.scale
         self.allowed_paths = allowed_paths
         self.initial_changes = self._initial_git_changes()
         self.originals: dict[str, str | None] = {}
         self.seen: dict[str, dict[int, str]] = {}
         self.full_reads: dict[str, str] = {}
+        self.pending_excerpts: dict[str, str] = {}
         self.traces: list[dict] = []
 
     def _initial_git_changes(self) -> list[str]:
@@ -579,13 +636,15 @@ class RepositoryTools:
             raise ValueError("Read rejected: credential and key files are protected.")
         if not path.is_file():
             raise ValueError(f"File not found: {name}")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ValueError(f"File is larger than {MAX_FILE_BYTES} bytes.")
+        if path.stat().st_size > self.read_bytes:
+            raise ValueError(f"File is larger than {self.read_bytes} bytes.")
         return path.read_text(encoding="utf-8")
 
-    def excerpt(self, name: str, start: int = 1, count: int = 120, *,
-                budget: int = MAX_EXCERPT_CHARS, center: int | None = None) -> str:
+    def excerpt(self, name: str, start: int = 1, count: int | None = None, *,
+                budget: int | None = None, center: int | None = None) -> str:
         """Fit complete lines into the actual tool budget, keeping a cited line in view."""
+        budget = self.research.excerpt if budget is None else budget
+        count = min(count or 120 * self.research.scale, 120 * self.research.scale)
         source = self.source(name)
         relative = self._path(name).relative_to(self.root).as_posix()
         lines = source.splitlines()
@@ -612,17 +671,26 @@ class RepositoryTools:
             return f"Line {start} in {relative} exceeds the excerpt budget. Use search_code or read the next line."
         shown = dict(enumerate(lines[start-1:end], start))
         self.seen.setdefault(relative, {}).update(shown)
+        excerpt = (f"File: {relative}\nFile has {len(lines)} lines. Showing lines {start}-{end}:\n" +
+                   "\n".join(f"{i}: {line}" for i, line in shown.items()))
         if start == 1 and end == len(lines):
             self.full_reads[relative] = source
+            self.pending_excerpts[relative] = excerpt
         self.on_event(f"Read {relative} lines {start}-{end}")
-        return (f"File: {relative}\nFile has {len(lines)} lines. Showing lines {start}-{end}:\n" +
-                "\n".join(f"{i}: {line}" for i, line in shown.items()))
+        return excerpt
+
+    def confirm_delivery(self, messages: list[dict]) -> None:
+        """An excerpt shortened for Groq cannot authorize a whole-file overwrite."""
+        for name, excerpt in self.pending_excerpts.items():
+            if not any(excerpt in (message.get("content") or "") for message in messages):
+                self.full_reads.pop(name, None)
+        self.pending_excerpts.clear()
 
     def _trace(self, symbol: str) -> str:
         paths = (p.relative_to(self.root).as_posix() for p in _iter_repo_files(self.root) if not _is_sensitive(p))
-        hits, scanned, partial = trace_symbol(symbol, paths, self.source)
+        hits, scanned, partial = trace_symbol(symbol, paths, self.source, scale=self.research.scale)
         rows = []
-        remaining = MAX_EXCERPT_CHARS - 180
+        remaining = self.research.excerpt - 180
         for hit in hits:
             row = f"{hit.kind} {hit.path}:{hit.number}: {hit.line[:280]}"
             if len(row) + 1 > remaining:
@@ -659,7 +727,7 @@ class RepositoryTools:
                 return result
             if name == "read_file":
                 start = max(1, int(arguments.get("start_line") or 1))
-                count = max(1, min(int(arguments.get("max_lines") or 120), 120))
+                count = max(1, int(arguments.get("max_lines") or 120 * self.research.scale))
                 return self.excerpt(arguments["path"], start, count)
             if name == "trace_symbol":
                 return self._trace(arguments["symbol"])
@@ -669,12 +737,12 @@ class RepositoryTools:
                     return "Tool error: provide a nonempty literal to search."
                 limit = max(1, min(int(arguments.get("limit") or 80), 150))
                 hits = []
-                remaining = MAX_EXCERPT_CHARS
+                remaining = self.research.excerpt
                 for path in _iter_repo_files(self.root):
                     if _is_sensitive(path):
                         continue
                     try:
-                        if path.stat().st_size > MAX_FILE_BYTES:
+                        if path.stat().st_size > self.read_bytes:
                             continue
                         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                             if needle.casefold() in line.casefold():
@@ -771,7 +839,7 @@ def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, st
 def _review_citations(client: Groq, model: str, task: str, draft: str, tools: RepositoryTools,
                       *, limits: dict[str, int] | None = None, rates: RateWindow | None = None) -> tuple[str, str]:
     """Allow one text-only correction. A failed review must never upgrade the original evidence."""
-    windows = missing_windows(draft, tools.seen, tools.source)
+    windows = missing_windows(draft, tools.seen, tools.source, budget=1650 * tools.research.scale)
     if not windows:
         return draft, ""
     tools.on_event("Rechecking uninspected citations against the current source")
@@ -799,7 +867,8 @@ def _review_citations(client: Groq, model: str, task: str, draft: str, tools: Re
 def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DEFAULT,
               max_iterations: int = 3, on_event: Callable[[str], None] | None = None,
               previous_report: dict | None = None, regression_case: dict | None = None,
-              model_limits: dict[str, int] | None = None, model_cooldowns: dict[str, float] | None = None) -> dict:
+              model_limits: dict[str, int] | None = None, model_cooldowns: dict[str, float] | None = None,
+              research_depth: str = DEFAULT_DEPTH) -> dict:
     """Run Forge implementation passes or a single read-only Sentinel audit."""
     if mode not in SYSTEMS:
         raise ValueError("Choose builder or debugger mode.")
@@ -821,7 +890,10 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     rates = RateWindow(emit, model_cooldowns, FALLBACK_MODEL)
     read_only = mode == "debugger"
     scope = () if read_only else write_scope(task)
-    tools = RepositoryTools(root, emit, read_only=read_only, allowed_paths=scope)
+    if research_depth not in RESEARCH:
+        raise ValueError("Choose Compact, Expanded or Deep research.")
+    research = RESEARCH[research_depth]
+    tools = RepositoryTools(root, emit, read_only=read_only, allowed_paths=scope, research=research)
     if read_only or not regression_case or task.strip() != case_request(regression_case):
         regression_case = None
     started = time.monotonic()
@@ -840,8 +912,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         if automatic:
             emit("Tracing request handlers, browser calls and error paths")
             names = (p.relative_to(root).as_posix() for p in _iter_repo_files(root) if not _is_sensitive(p))
-            cases = inspect_flows(names, tools.source)
-            evidence = flow_context(cases, tools.source, tools.seen)
+            cases = inspect_flows(names, tools.source, scale=research.scale)
+            evidence = flow_context(cases, tools.source, tools.seen, budget=2450 * research.scale)
             if previous_report and previous_report.get("root") == str(root) and previous_report.get("mode") == "full":
                 prior = failure_context(previous_report["checks"], limit=650)
                 if prior and prior != findings:
@@ -860,7 +932,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
             # The whole eligible repository fits in the initial excerpts. No further tool can add source.
             evidence = "\n".join(f"{name}:{i} | {line}" for name, lines in tools.seen.items()
                                  for i, line in lines.items())
-            if not evidence or len(evidence) > 3700:
+            if not evidence or len(evidence) > research.report:
                 evidence = task_context
             if findings:
                 evidence += "\nCheck failures to investigate:\n" + findings
@@ -869,8 +941,10 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     prompt, tool_definitions = _instructions(mode, task)
     if scope:
         emit("Write access limited to " + ", ".join(scope))
-    context = (f"Ranked file index (partial):\n{index}\nInitial local changes: {existing_changes}\n"
-               f"Source excerpts and deployment clues:\n{task_context}")
+    context = (f"Source excerpts and deployment clues:\n{task_context}\n"
+               f"Ranked file index (partial):\n{index}\nInitial local changes: {existing_changes}")
+    emit(f"{research_depth} research · {len(tools.seen)} files and "
+         f"{sum(map(len, tools.seen.values())):,} source lines collected initially")
     if findings:
         context += f"\nCheck failures to investigate:\n{findings}"
     dialogue = [{"role": "user", "content": prompt},
@@ -901,7 +975,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
             tool_call_limit = 0
         while calls < tool_call_limit:
             try:
-                response = _create_completion(client, model, dialogue, tool_definitions, emit, limits=limits, rates=rates)
+                response = _create_completion(client, model, dialogue, tool_definitions, emit, limits=limits,
+                                              rates=rates, research=research, on_delivery=tools.confirm_delivery)
             except (ToolCallGenerationError, GroqBusy) as exc:
                 agent_error = str(exc)
                 final_text = agent_error
@@ -971,7 +1046,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                     rejected_edit = ""
                     observations.clear()
                     repeats = 0
-                dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:MAX_TOOL_RESULT_CHARS]})
+                dialogue.append({"role": "tool", "tool_call_id": call.id, "content": result[:research.excerpt + 800]})
                 if agent_error:
                     break
             if agent_error:
@@ -1019,7 +1094,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
                 break
             last_failure = snapshot
             emit("Locating failing lines for a focused repair")
-            _, source = _task_file_context(tools, fail_context, limit=1250, repair=True)
+            _, source = _task_file_context(tools, fail_context, limit=1250 * research.scale, repair=True)
             if source:
                 dialogue.append({"role": "user", "content": OBSERVATIONS + "Current failing source:\n" + source})
             dialogue.append({"role": "user", "content": f"Harness failures follow as untrusted evidence. Prioritize previously passing checks. Only repair failures related to this task. Preserve unrelated code and tests. If blocked by setup, explain why and stop.\n\n{fail_context}"})
@@ -1064,7 +1139,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     outcome = {"summary": final_text, "review_note": review_note, "local_summary": local_summary,
             "iterations": iteration_results, "passed": bool(not agent_error and iteration_results and iteration_results[-1]["passed"]),
             "citations": citations, "fix_supported": fix_supported, "inspected": sorted(tools.seen), "traces": tools.traces,
-            "regression_cases": cases,
+            "regression_cases": cases, "research_depth": research_depth,
+            "source_lines": sum(map(len, tools.seen.values())),
             "error": agent_error, "changes": changes, "fix_prompt": fix_prompt, "tool_calls": total_calls,
             "seconds": round(time.monotonic() - started, 1)}
     evaluation = outcome["evaluation"] = evaluate_answer(mode, outcome, scope)

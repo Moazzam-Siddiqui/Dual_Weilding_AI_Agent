@@ -66,19 +66,20 @@ def _text_hits(lines: list[str], symbol: str) -> dict[int, str]:
     return hits
 
 
-def trace_symbol(symbol: str, names: Iterable[str], load: Callable[[str], str]) -> tuple[list[Hit], int, bool]:
+def trace_symbol(symbol: str, names: Iterable[str], load: Callable[[str], str], *,
+                 scale: int = 1) -> tuple[list[Hit], int, bool]:
     """Return candidate locations across files, balancing definitions, callers and tests."""
     if not isinstance(symbol, str) or not symbol.isidentifier() or len(symbol) > 100:
         raise ValueError("Provide one identifier without parentheses or a module prefix.")
     groups: dict[str, list[Hit]] = {kind: [] for kind in KINDS}
-    remaining = 6_000_000
+    remaining = 6_000_000 * scale
     scanned = 0
     partial = False
     for name in names:
         suffix = Path(name).suffix[1:].lower()
         if suffix not in CODE or name.endswith((".min.js", ".min.css")):
             continue
-        if remaining <= 0 or scanned >= 600:
+        if remaining <= 0 or scanned >= 600 * scale:
             partial = True
             break
         try:
@@ -99,10 +100,10 @@ def trace_symbol(symbol: str, names: Iterable[str], load: Callable[[str], str]) 
         for number, kind in sorted(matches.items()):
             if TEST_PATH.search(name) and kind in {"call", "reference"}:
                 kind = "test"
-            if counts[kind] >= 3 or len(groups[kind]) >= 12:
+            if counts[kind] >= 3 * scale or len(groups[kind]) >= 12 * scale:
                 partial = True
                 continue
             counts[kind] += 1
             groups[kind].append(Hit(kind, name, number, lines[number - 1]))
-    ordered = [group[i] for i in range(12) for group in groups.values() if i < len(group)]
+    ordered = [group[i] for i in range(12 * scale) for group in groups.values() if i < len(group)]
     return ordered, scanned, partial

@@ -65,6 +65,18 @@ Paste a public repository link into the app, for example `https://github.com/own
 
 Forge allows up to four passes of ten tool calls each. Sentinel has one pass of up to seven calls. Tool calls are local to the selected workspace. Review the harness commands before running them on untrusted repositories.
 
+## Research depth
+
+Choose **Research depth** below the prompt. **Expanded** is the default. The selection follows you between Sentinel and Forge. Use **Deep** to inspect larger files, distant citations, callers and related tests. **Compact** keeps requests smaller when the account has limited throughput.
+
+| Depth | Initial source | Each source read | Working context | Local symbol search | Web flow scan | Caller trace |
+|---|---:|---:|---:|---:|---:|---:|
+| Compact | 1,900 | 2,700 | 6,000 | 160 files | 200 files | 600 files |
+| Expanded | 6,500 | 5,500 | 15,000 | 320 files | 400 files | 1,200 files |
+| Deep | 12,000 | 9,000 | 30,000 | 640 files | 800 files | 2,400 files |
+
+The first three columns are character ceilings. Local searches also stop at their character budgets. The app preserves the task and fits a selection of the collected evidence into each Groq request. It can shorten history or source material to leave room for the answer. A larger setting can cost more tokens and take longer. The result shows how many files and source lines were collected locally. A whole-file replacement still requires a complete excerpt delivered to Forge. The write limit stays at 160,000 bytes even when Deep can read a larger file.
+
 ## Groq limits and handoffs
 
 Both agents use the same request budget. Set `GROQ_REQUEST_TOKEN_BUDGET` in the environment or `.env` to change the default of 8,000 tokens per request. The estimate uses serialized UTF-8 bytes divided by three, plus framing overhead. It includes instructions, tool schemas and the response. Run settings reserve some space for repository context. The app recalculates the estimate with actual excerpts before each request. This is an estimate. Groq can still enforce a different token count or a cumulative per-minute limit.
@@ -87,17 +99,17 @@ The disposable project contains a discount bug at exactly ten items. Sentinel st
 
 ### How the agents choose what to inspect
 
-Both agents rank files locally before contacting Groq. Paste a location such as `src/orders.py:143`, a Python traceback, or a function name such as `calculateTotal()` to focus the initial excerpts. The ranking considers entry points, manifests, task terms and symbol matches. Local symbol lookup is bounded to the first 160 ranked candidates and about two million characters. Follow-up searches can inspect other files. Repeated identical reads trigger an early summary.
+Both agents rank files locally before contacting Groq. Paste a location such as `src/orders.py:143`, a Python traceback, or a function name such as `calculateTotal()` to focus the initial excerpts. The ranking considers entry points, manifests, task terms and symbol matches. Local symbol lookup scans ranked candidates with character budgets of about two, four or eight million depending on depth. Follow-up searches can inspect other files. Repeated identical reads trigger an early summary.
 
 ### Run Sentinel without a prompt
 
 Leave the investigation box empty and click **Run Sentinel**. The audit checks syntax, identifies available test suites and looks for reproducible failures. It can use failures from the previous full suite on the same checkout as leads. It does not import project modules, launch a web server or execute project tests. Use **Harness → Full suite** for test execution on trusted projects.
 
-For Flask-style applications, Sentinel looks for unchecked string operations on JSON fields and browser requests that parse JSON after a redirect to HTML. It checks up to 200 eligible files or about three million characters. When it finds these patterns, it sends the related source lines together for a focused review. If the complete eligible project fits in the initial excerpts, Sentinel can also go straight to reporting. Otherwise it uses the general repository investigation loop. These are static checks with limited coverage. A clean result cannot rule out runtime bugs.
+For Flask-style applications, Sentinel looks for unchecked string operations on JSON fields and browser requests that parse JSON after a redirect to HTML. The scan has a character budget of about three, six or twelve million depending on depth. When it finds these patterns, it sends the related source lines together for a focused review. If the complete eligible project fits in the initial excerpts, Sentinel can also go straight to reporting. Otherwise it uses the general repository investigation loop. These are static checks with limited coverage. A clean result cannot rule out runtime bugs.
 
 **Suggested regression tests** lists candidate triggers and expected outcomes. **Review this case in Forge** opens a scoped draft. Run Forge to apply the repair and recheck the pattern. Disappearance of the pattern is a static signal. Confirm the behavior with the proposed regression test. Template metadata suggestions appear as warnings. Literal Flask routes and dynamic template expressions are excluded from missing-file checks, while missing static assets still fail verification.
 
-For cross-file bugs, try **Trace discount_rate through its callers and tests. Explain why exactly ten items receive no discount.** Both agents can use `trace_symbol` to group likely definitions, calls, imports and tests. Python tracing uses the syntax tree and follows direct import aliases. Other languages use text patterns. Results are candidates, especially when names overlap. Each lookup inspects up to 600 eligible files or roughly six million characters. Expand **Definitions, callers and tests** to review the matches.
+For cross-file bugs, try **Trace discount_rate through its callers and tests. Explain why exactly ten items receive no discount.** Both agents can use `trace_symbol` to group likely definitions, calls, imports and tests. Python tracing uses the syntax tree and follows direct import aliases. Other languages use text patterns. Results are candidates, especially when names overlap. The character budget per lookup is roughly six, twelve or twenty-four million depending on depth. Expand **Definitions, callers and tests** to review the matches.
 
 Sentinel runs a quick scan first and uses failing checks as investigation leads. It compares report citations with the numbered source lines supplied during the audit. A match confirms the location was inspected. Reproducing the behavior is still necessary to establish the cause. Missing or unmatched references are flagged for review.
 

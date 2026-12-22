@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 load_dotenv(ROOT / ".env")
 
 from duel_agent.agent import FALLBACK_MODEL, MODEL_DEFAULT, get_api_key, run_agent, task_budget
+from duel_agent.budget import DEFAULT_DEPTH, RESEARCH
 from duel_agent.evaluation import evaluate_answer
 from duel_agent.rate_limits import MAX_WAIT_SECONDS, duration
 from duel_agent.github import (
@@ -280,7 +281,8 @@ def run_workflow(mode: str, task: str, model: str, passes: int) -> None:
         result = run_agent(mode, task, root, model=model, max_iterations=passes, on_event=log,
                            previous_report=state.get("latest_report"), regression_case=selected,
                            model_limits=state.setdefault("groq_limits", {}),
-                           model_cooldowns=state.setdefault("groq_cooldowns", {}))
+                           model_cooldowns=state.setdefault("groq_cooldowns", {}),
+                           research_depth=state["research_depth"])
         result.update(events=events, task=task)
         state[mode + "_result"] = result
         state.latest_report = result["iterations"][-1]
@@ -348,7 +350,7 @@ def show_sources(result: dict, builder: bool) -> None:
         st.warning(f"Unverified source locations · {len(citations) - matched}. Check these before editing.")
     with st.expander(f"Source evidence · {matched}/{len(citations)} locations matched · {len(files)} files inspected",
                      expanded=bool(citations) and matched < len(citations)):
-        st.caption("A match means Sentinel saw the cited lines. Reproduce the behavior to confirm the diagnosis.")
+        st.caption("A match means the cited lines were collected locally. Reproduce the behavior to confirm the diagnosis.")
         for item in citations:
             st.text(item["location"] + ("  ·  Inspected" if item["matched"] else "  ·  Unverified"))
             if item["matched"]:
@@ -378,6 +380,9 @@ def show_report(mode: str, result: dict) -> None:
                     unsafe_allow_html=True)
         with st.expander("Original request"):
             st.text(result["task"])
+        if depth := result.get("research_depth"):
+            st.caption(f"{depth} research · {len(result['inspected']):,} files · "
+                       f"{result['source_lines']:,} source lines collected")
         if result["error"]:
             st.error(result["error"])
         elif not latest["passed"]:
@@ -495,6 +500,11 @@ def agent_panel(mode: str) -> None:
                           args=(label, state[key + "_undo"]))
             if not builder:
                 st.caption("Leave blank and click Run Sentinel to find likely bugs and suggest regression tests automatically.")
+            state.setdefault("research_depth", DEFAULT_DEPTH)
+            depth = st.radio("Research depth", list(RESEARCH), key="research_depth", horizontal=True)
+            research = RESEARCH[depth]
+            st.caption(f"Up to {research.initial:,} characters of initial source and {research.dialogue:,} "
+                       "characters of working context. Both agents share this setting. Groq limits still apply.")
             with st.expander("Run settings"):
                 state.setdefault(mode + "_model", MODEL_DEFAULT)
                 model = st.text_input("Groq model", key=mode + "_model")
@@ -570,7 +580,7 @@ st.markdown(f"""<div class="dw-head">
 </div>""", unsafe_allow_html=True)
 
 # Keep drafts when their widgets are temporarily hidden by a workflow switch.
-for draft_key in ("builder_task", "debugger_task", "builder_model", "debugger_model", "passes", "check_level", "commit_title"):
+for draft_key in ("builder_task", "debugger_task", "builder_model", "debugger_model", "passes", "check_level", "commit_title", "research_depth"):
     if draft_key in state:
         state[draft_key] = state[draft_key]
 

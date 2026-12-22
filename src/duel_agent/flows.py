@@ -54,15 +54,15 @@ def _json_fields(fn):
             yield start, stmt.lineno, lookup.args[0].value, value.func.attr
 
 
-def inspect_flows(names: Iterable[str], load: Callable[[str], str]) -> list[dict]:
+def inspect_flows(names: Iterable[str], load: Callable[[str], str], *, scale: int = 1) -> list[dict]:
     """Build candidate regression cases without importing, starting or sending requests to the app."""
     findings, redirects, readers = [], {}, []
-    remaining, count = 3_000_000, 0
+    remaining, count = 3_000_000 * scale, 0
     for name in names:
         suffix = Path(name).suffix.lower()
         if suffix not in {".py", ".html", ".htm", ".js", ".jsx", ".ts", ".tsx", ".vue"}:
             continue
-        if count >= 200 or remaining <= 0:
+        if count >= 200 * scale or remaining <= 0:
             break
         count += 1
         try:
@@ -130,7 +130,7 @@ def inspect_flows(names: Iterable[str], load: Callable[[str], str]) -> list[dict
             "risk": "The browser can follow a redirect to a rendered page. Parsing that HTML as JSON fails.",
             "lines": {server: [redirect - 1, redirect, page, route, decorator], name: [fetch, parse]},
         })
-    return findings[:6]
+    return findings[:6 * scale]
 
 
 def case_cleared(case: dict, load: Callable[[str], str]) -> bool:

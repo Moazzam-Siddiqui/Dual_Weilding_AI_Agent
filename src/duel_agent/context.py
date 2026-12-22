@@ -32,6 +32,12 @@ LOCATION = re.compile(
 def locations(text: str) -> list[tuple[str, int, int]]:
     """Accept relative path:line, GitHub anchors and Python traceback frames."""
     text = re.sub(r"(?<![\w./-])\./", "", text.replace("\\", "/"))
+    # Accept explicit adjacent Markdown fields. Never pair a number with a distant filename.
+    text = re.sub(
+        r"(?im)^[ \t*]*file:[ \t*\x60]*([\w./-]+\.[\w-]+)[ \t*\x60]*\r?\n"
+        r"[ \t*]*(?:faulty |affected )?line:[ \t*\x60]*L?(\d{1,8})\b",
+        r"\1:\2", text,
+    )
     # Markdown reports sometimes split a path and its line number into adjacent cells.
     text = re.sub(r"(?m)(\|[ \t]*[\x60*]*)([\w./-]+\.[\w-]+)[\x60*]*[ \t]*\|[ \t]*[\x60*]*L?(\d+)",
                   r"\1\2:\3", text)
@@ -79,7 +85,8 @@ def _imports(name: str, source: str) -> set[str]:
     return candidates
 
 
-def select_sources(names: list[str], task: str, load: Callable[[str], str]) -> tuple[list[str], dict[str, int]]:
+def select_sources(names: list[str], task: str, load: Callable[[str], str], *,
+                   scale: int = 1) -> tuple[list[str], dict[str, int]]:
     """Rank explicit references first. Look up distinctive symbols within a bounded local read budget."""
     task = re.sub(r"(?<![\w./-])\./", "", task.replace("\\", "/"))
     refs = dict.fromkeys(FILE.findall(task))
@@ -120,13 +127,13 @@ def select_sources(names: list[str], task: str, load: Callable[[str], str]) -> t
 
     symbols = re.findall(r"\b[A-Za-z_]\w{2,79}\b", task)
     explicit = re.findall(r"\b([a-zA-Z_]\w{2,79})\(", task)
-    keys = list(dict.fromkeys(explicit + [s for s in symbols if "_" in s or re.search(r"[a-z][A-Z]", s)]))[:8]
-    routes = re.findall(r"""(?<![\w./])/[a-zA-Z][\w/-]*""", task)[:5]
+    keys = list(dict.fromkeys(explicit + [s for s in symbols if "_" in s or re.search(r"[a-z][A-Z]", s)]))[:8 * scale]
+    routes = re.findall(r"""(?<![\w./])/[a-zA-Z][\w/-]*""", task)[:5 * scale]
     if keys or routes or (words and not deploying):
         token = re.compile(r"\b(?:" + "|".join(map(re.escape, keys)) + r")\b") if keys else None
-        remaining = 2_000_000
+        remaining = 2_000_000 * scale
         scan_types = SOURCE_SUFFIXES if keys else {"py", "js", "ts", "jsx", "tsx", "vue", "html", "htm"}
-        for name in sorted(scores, key=scores.get, reverse=True)[:160 if keys or routes else 12]:
+        for name in sorted(scores, key=scores.get, reverse=True)[:(160 if keys or routes else 12) * scale]:
             if remaining <= 0:
                 break
             if name in focus or Path(name).suffix[1:].lower() not in scan_types:
@@ -152,7 +159,7 @@ def select_sources(names: list[str], task: str, load: Callable[[str], str]) -> t
                     best, focus[name] = weight, number
             scores[name] += best
     if not deploying:
-        seeds = sorted(scores, key=scores.get, reverse=True)[:3]
+        seeds = sorted(scores, key=scores.get, reverse=True)[:3 * scale]
         for seed in seeds:
             if not seed.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
                 continue
