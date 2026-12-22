@@ -15,8 +15,9 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 load_dotenv(ROOT / ".env")
 
-from duel_agent.agent import MODEL_DEFAULT, get_api_key, run_agent, task_budget
+from duel_agent.agent import FALLBACK_MODEL, MODEL_DEFAULT, get_api_key, run_agent, task_budget
 from duel_agent.evaluation import evaluate_answer
+from duel_agent.rate_limits import MAX_WAIT_SECONDS, duration
 from duel_agent.github import (
     GitHubRepoError, checkout_paths, checkout_signature, commit_forge_changes,
     connect_github_repo, get_github_token, get_local_checkout_changes,
@@ -82,6 +83,12 @@ def agent_blocker(mode: str) -> str:
         return "Enter a Groq model under Run settings."
     if mode == "builder" and not state.get("builder_task", "").strip():
         return "Describe a change above or select a preset to run Forge."
+    deadlines = state.get("groq_cooldowns", {})
+    selected = state.get(mode + "_model", MODEL_DEFAULT).strip()
+    wait = min(deadlines.get(selected, 0), deadlines.get(FALLBACK_MODEL, 0)) - time.monotonic()
+    if wait > MAX_WAIT_SECONDS:
+        return (f"Groq needs about {duration(wait)} before another request. Your draft and last result are saved. "
+                "You can run Harness while you wait.")
     return preview_budget(mode, state.get(mode + "_task", "")).warning
 
 
@@ -272,7 +279,8 @@ def run_workflow(mode: str, task: str, model: str, passes: int) -> None:
         selected = next((case for case in cases if builder and task == case_request(case)), None)
         result = run_agent(mode, task, root, model=model, max_iterations=passes, on_event=log,
                            previous_report=state.get("latest_report"), regression_case=selected,
-                           model_limits=state.setdefault("groq_limits", {}))
+                           model_limits=state.setdefault("groq_limits", {}),
+                           model_cooldowns=state.setdefault("groq_cooldowns", {}))
         result.update(events=events, task=task)
         state[mode + "_result"] = result
         state.latest_report = result["iterations"][-1]

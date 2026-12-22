@@ -106,7 +106,7 @@ class AgentEvidenceTests(unittest.TestCase):
             audit = agent.run_agent("debugger", "", self.root, model_limits=limits)
         self.assertEqual(audit["tool_calls"], 0)
         self.assertNotIn("tools", create.call_args.kwargs)
-        self.assertIn("print(1 / 0)", create.call_args.kwargs["messages"][-1]["content"])
+        self.assertIn("app.py:1 | print(1 / 0)", create.call_args.kwargs["messages"][-1]["content"])
         self.assertEqual(limits, {agent.MODEL_DEFAULT: 512})
         self.assertTrue(audit["citations"][0]["matched"])
 

@@ -2,6 +2,7 @@
 
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from duel_agent.github import GitHubRepoError
+from duel_agent.agent import FALLBACK_MODEL, MODEL_DEFAULT
 from duel_agent.harness import run_harness
 from duel_agent.prompts import AUDIT_TASK, audit_request
 
@@ -109,6 +111,22 @@ class RunButtonTests(unittest.TestCase):
             self.assertEqual(self.app.session_state["standalone_report"][0]["mode"], expected)
         self.connect.assert_called_once()
         self.agent.assert_not_called()
+
+    def test_long_cooldown_keeps_previous_result_and_allows_harness(self):
+        self.app.text_input(key="github_url").set_value(self.url)
+        self.app.text_area(key="builder_task").set_value("Improve docs")
+        self.click_run("builder", "Run Forge")
+        self.app.session_state["groq_cooldowns"] = {MODEL_DEFAULT: time.monotonic() + 180,
+                                                   FALLBACK_MODEL: time.monotonic() + 300}
+        self.app.text_area(key="builder_task").set_value("Review the changes")
+        self.click_run("builder", "Run Forge")
+        self.assertEqual(self.agent.call_count, 1)
+        self.assertTrue(any("3m" in w.value for w in self.app.warning))
+        self.assertEqual(self.app.session_state["builder_result"]["task"], "Improve docs")
+        self.assertEqual(self.app.text_area(key="builder_task").value, "Review the changes")
+        self.app.radio(key="workflow").set_value("Harness").run()
+        self.click_run("harness", "Run Harness")
+        self.assertIn("standalone_report", self.app.session_state)
 
     def test_failed_connection_never_runs_on_previous_checkout(self):
         self.app.text_input(key="github_url").set_value(self.url)

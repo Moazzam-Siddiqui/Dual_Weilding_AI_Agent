@@ -57,6 +57,7 @@ def evaluate(live=False, model=agent.MODEL_DEFAULT):
         path = root / "pricing.py"
         path.write_text(SOURCE, encoding="utf-8")
         limits = {}
+        cooldowns = {}
         if not live:
             stack.enter_context(patch.object(agent, "get_api_key", return_value="offline"))
             api = stack.enter_context(patch.object(agent, "Groq")).return_value.chat.completions.create
@@ -68,7 +69,7 @@ def evaluate(live=False, model=agent.MODEL_DEFAULT):
                 reply("Fixed pricing.py."),
                 reply("All tests passed."),
             ]
-        audit = agent.run_agent("debugger", "", root, model, model_limits=limits)
+        audit = agent.run_agent("debugger", "", root, model, model_limits=limits, model_cooldowns=cooldowns)
         summary = audit["summary"]
         scores = {
             "audit_read_only": not audit["changes"] and path.read_text() == SOURCE,
@@ -81,7 +82,8 @@ def evaluate(live=False, model=agent.MODEL_DEFAULT):
         if all(scores.values()):
             task = "Change only pricing.py. Preserve the docstring and conditional expression. Correct the comparison.\n"
             task += audit_request(AUDIT_TASK, summary, audit["fix_prompt"])
-            edit = agent.run_agent("builder", task, root, model, max_iterations=1, model_limits=limits)
+            edit = agent.run_agent("builder", task, root, model, max_iterations=1, model_limits=limits,
+                                   model_cooldowns=cooldowns)
             scores["repair_scope"] = [c["path"] for c in edit["changes"]] == ["pricing.py"]
             scores["repair_correct"] = correct_boundary(path.read_text(encoding="utf-8"))
             scores["repair_verified"] = edit["passed"]

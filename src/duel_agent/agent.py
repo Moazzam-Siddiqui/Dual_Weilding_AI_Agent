@@ -20,6 +20,7 @@ from .context import (
 )
 from .flows import case_cleared, flow_context, inspect_flows
 from .evaluation import evaluate_answer, linked_fix
+from .rate_limits import GroqBusy, RateWindow
 from .prompts import AUDIT_TASK, COMMON, REPORT_GOALS, REPORT_ONLY, SYSTEMS, case_request, failure_context, split_audit, write_scope
 from .harness import Check, HarnessReport, SKIP_DIRS, run_harness
 from .trace import trace_symbol
@@ -225,37 +226,33 @@ def _completion_cap(exc: Exception) -> int | None:
 
 
 def _request_chat(client: Groq, params: dict, limits: dict[str, int] | None,
-                  emit: Callable[[str], None] | None = None):
-    """Allow one output correction and one short advertised cooldown per request."""
-    model = params["model"]
-    budget = request_budget(params, limits)
-    if budget.warning:
-        raise ToolCallGenerationError(budget.warning)
-    requested = budget.output
-    request = {**params, "max_completion_tokens": requested}
-    waited = False
-    while True:
+                  emit: Callable[[str], None] | None = None, *, rates: RateWindow | None = None):
+    """Retry only inference. Recompute the response allowance for the selected model."""
+    rates = rates or RateWindow(emit)
+
+    def send(model: str):
+        request = {**params, "model": model}
+        if model != params["model"]:
+            request["max_completion_tokens"] = min(900, request["max_completion_tokens"])
+            if model.startswith("openai/gpt-oss-"):
+                request.update(include_reasoning=False, reasoning_effort="low")
+        budget = request_budget(request, limits)
+        if budget.warning:
+            raise ToolCallGenerationError(budget.warning)
+        request["max_completion_tokens"] = budget.output
         try:
             return client.chat.completions.create(**request)
         except Exception as exc:
             limit = _completion_cap(exc)
-            if limit and limit < requested and request["max_completion_tokens"] == requested:
-                if limits is not None:
-                    limits[model] = limit
-                if emit:
-                    emit(f"Retrying {model} with its {limit}-token response limit")
-                request["max_completion_tokens"] = limit
-                continue
-            if waited or getattr(exc, "status_code", None) != 429:
+            if not limit or limit >= budget.output:
                 raise
-            headers = getattr(getattr(exc, "response", None), "headers", {})
-            delay = str(headers.get("retry-after", ""))
-            if not re.fullmatch(r"\d{1,3}(?:\.\d+)?", delay) or not 0 < float(delay) <= 8:
-                raise
-            waited = True
-            if emit:
-                emit(f"Groq requested a {delay}s pause before retrying")
-            time.sleep(float(delay) + 0.1)
+            if limits is not None:
+                limits[model] = limit
+            rates.emit(f"Retrying {model} with its {limit}-token response limit")
+            request["max_completion_tokens"] = limit
+            return client.chat.completions.create(**request)
+
+    return rates.request(params["model"], send)
 
 
 def _dialogue_size(dialogue: list[dict]) -> int:
@@ -306,26 +303,23 @@ def _request_messages(dialogue: list[dict]) -> list[dict]:
 
 
 def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: list[dict], emit: Callable[[str], None],
-                       *, limits: dict[str, int] | None = None):
+                       *, limits: dict[str, int] | None = None, rates: RateWindow | None = None):
     if limits is None:
         limits = {}
     attempts = [(model, 0.1), (model, 0.0), (FALLBACK_MODEL, 0.0)]
     max_output_tokens = ACTION_TOKENS
-    throttled = False
+    rates = rates or RateWindow(emit, fallback=FALLBACK_MODEL)
     read_only = not any(tool.get("function", {}).get("name") == "write_file" for tool in tools)
     for index, (attempt_model, temperature) in enumerate(attempts):
-        if throttled and attempt_model == model:
-            continue
         _compact_dialogue(dialogue)
         if index:
-            if not throttled:
-                fields = ", ".join(t["function"]["name"] + "(" + ", ".join(t["function"]["parameters"]["properties"]) + ")"
-                                   for t in tools)
-                directive = "Stay read-only." if read_only else "Make small focused changes."
-                dialogue.append({"role": "user", "content": f"The prior request was rejected. {directive} "
-                                 f"Use just these tool names and argument keys: {fields}. "
-                                 "If ready to report, respond directly in prose."})
-                emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
+            fields = ", ".join(t["function"]["name"] + "(" + ", ".join(t["function"]["parameters"]["properties"]) + ")"
+                               for t in tools)
+            directive = "Stay read-only." if read_only else "Make small focused changes."
+            dialogue.append({"role": "user", "content": f"The prior request was rejected. {directive} "
+                             f"Use just these tool names and argument keys: {fields}. "
+                             "If ready to report, respond directly in prose."})
+            emit(f"Retrying tool call with {'a lower temperature' if index == 1 else FALLBACK_MODEL}")
         try:
             params = {"model": attempt_model, "messages": _request_messages(dialogue), "tools": tools,
                       "tool_choice": "auto", "parallel_tool_calls": False,
@@ -339,22 +333,16 @@ def _create_completion(client: Groq, model: str, dialogue: list[dict], tools: li
             if attempt_model.startswith("openai/gpt-oss-"):
                 focused_config = not read_only and "render.yaml" in dialogue[0]["content"].lower()
                 params.update(include_reasoning=False, reasoning_effort="low" if temperature == 0.0 or focused_config else "medium")
-            response = _request_chat(client, params, limits, emit)
+            response = _request_chat(client, params, limits, emit, rates=rates)
             if response.choices and getattr(response.choices[0], "finish_reason", None) == "length":
                 if index == len(attempts) - 1:
                     raise ToolCallGenerationError("Groq cut off the response. No incomplete action was executed.")
                 emit("Groq cut off the response. Retrying with smaller steps")
                 continue
             return response
+        except GroqBusy:
+            raise
         except Exception as exc:
-            if getattr(exc, "status_code", None) == 429:
-                if attempt_model == FALLBACK_MODEL:
-                    raise ToolCallGenerationError("Groq is rate limited. The draft and any successful edits are preserved.") from exc
-                throttled = True
-                _compact_dialogue(dialogue, 3800)
-                max_output_tokens = 900
-                emit(f"Groq is rate limited. Switching to {FALLBACK_MODEL}")
-                continue
             parse_failure = _is_tool_parse_failure(exc)
             token_limit = _is_token_limit_error(exc)
             if not parse_failure and not token_limit:
@@ -406,14 +394,15 @@ def _prose(content: str | None) -> str:
     return text
 
 
-def _report_text(client: Groq, model: str, mode: str, record: str, *, limits: dict[str, int] | None = None) -> str:
+def _report_text(client: Groq, model: str, mode: str, record: str, *, limits: dict[str, int] | None = None,
+                 rates: RateWindow | None = None) -> str:
     """Start a fresh reporting conversation. Never replay agent instructions or action messages."""
     messages = [{"role": "system", "content": REPORT_ONLY + "\n" + REPORT_GOALS[mode]},
                 {"role": "user", "content": record}]
     params = {"model": model, "messages": messages, "temperature": 0.0, "max_completion_tokens": 1500}
     if model.startswith("openai/gpt-oss-"):
         params.update(include_reasoning=False, reasoning_effort="low")
-    choice = _request_chat(client, params, limits).choices[0]
+    choice = _request_chat(client, params, limits, rates=rates).choices[0]
     if (getattr(choice, "finish_reason", None) in {"length", "tool_calls", "function_call"}
             or getattr(choice.message, "tool_calls", None) or getattr(choice.message, "function_call", None)):
         return ""
@@ -421,7 +410,8 @@ def _report_text(client: Groq, model: str, mode: str, record: str, *, limits: di
 
 
 def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools, report: dict,
-                    *, evidence: str = "", limits: dict[str, int] | None = None) -> str:
+                    *, evidence: str = "", limits: dict[str, int] | None = None,
+                    rates: RateWindow | None = None) -> str:
     """Build a bounded evidence record from actual reads and edits, independent of dialogue compaction."""
     mode = "debugger" if tools.read_only else "builder"
     changes = tools.changes() if not tools.read_only else []
@@ -433,6 +423,8 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
             sections.append("Failed checks:\n" + failures)
         if not tools.read_only:
             sections.append("Recorded edits: " + (", ".join(c["path"] for c in changes) or "none"))
+        elif tools.seen and len(tools.seen) <= 8:
+            sections.append("Inspected paths for citations: " + ", ".join(tools.seen))
         if evidence:
             # Keep related server and client lines together even when the model changes.
             sections.append("Static investigation. Review each candidate against its cited lines. "
@@ -457,7 +449,9 @@ def _create_summary(client: Groq, model: str, task: str, tools: RepositoryTools,
         else:
             sections.append("No source lines were inspected.")
         try:
-            text = _report_text(client, selected, mode, "\n\n".join(sections), limits=limits)
+            text = _report_text(client, selected, mode, "\n\n".join(sections), limits=limits, rates=rates)
+        except GroqBusy:
+            raise
         except Exception:
             # Never feed a failed_generation back into the action loop or expose it in the UI.
             text = ""
@@ -775,7 +769,7 @@ def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, st
 
 
 def _review_citations(client: Groq, model: str, task: str, draft: str, tools: RepositoryTools,
-                      *, limits: dict[str, int] | None = None) -> tuple[str, str]:
+                      *, limits: dict[str, int] | None = None, rates: RateWindow | None = None) -> tuple[str, str]:
     """Allow one text-only correction. A failed review must never upgrade the original evidence."""
     windows = missing_windows(draft, tools.seen, tools.source)
     if not windows:
@@ -790,7 +784,9 @@ def _review_citations(client: Groq, model: str, task: str, draft: str, tools: Re
               "Return a complete report. Retain supported findings and correct or withdraw unsupported claims. "
               "Additional source evidence:\n" + "\n\n".join(excerpts))
     try:
-        revised = _report_text(client, model, "debugger", record, limits=limits)
+        revised = _report_text(client, model, "debugger", record, limits=limits, rates=rates)
+    except GroqBusy as exc:
+        return draft, "Source recheck unavailable. " + str(exc)
     except Exception:
         return draft, "Source recheck unavailable. The original audit is shown with its evidence flags."
     refs = audit_evidence(revised, combined)
@@ -803,7 +799,7 @@ def _review_citations(client: Groq, model: str, task: str, draft: str, tools: Re
 def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DEFAULT,
               max_iterations: int = 3, on_event: Callable[[str], None] | None = None,
               previous_report: dict | None = None, regression_case: dict | None = None,
-              model_limits: dict[str, int] | None = None) -> dict:
+              model_limits: dict[str, int] | None = None, model_cooldowns: dict[str, float] | None = None) -> dict:
     """Run Forge implementation passes or a single read-only Sentinel audit."""
     if mode not in SYSTEMS:
         raise ValueError("Choose builder or debugger mode.")
@@ -822,6 +818,7 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     if not root.is_dir():
         raise ValueError("Choose an existing repository folder.")
     emit = on_event or (lambda _message: None)
+    rates = RateWindow(emit, model_cooldowns, FALLBACK_MODEL)
     read_only = mode == "debugger"
     scope = () if read_only else write_scope(task)
     tools = RepositoryTools(root, emit, read_only=read_only, allowed_paths=scope)
@@ -861,7 +858,10 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
         if automatic and tools.full_reads and all(
                 p.relative_to(root).as_posix() in tools.full_reads for p in _iter_repo_files(root) if not _is_sensitive(p)):
             # The whole eligible repository fits in the initial excerpts. No further tool can add source.
-            evidence = task_context
+            evidence = "\n".join(f"{name}:{i} | {line}" for name, lines in tools.seen.items()
+                                 for i, line in lines.items())
+            if not evidence or len(evidence) > 3700:
+                evidence = task_context
             if findings:
                 evidence += "\nCheck failures to investigate:\n" + findings
     if not read_only and "render.yaml" in task.lower():
@@ -901,8 +901,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
             tool_call_limit = 0
         while calls < tool_call_limit:
             try:
-                response = _create_completion(client, model, dialogue, tool_definitions, emit, limits=limits)
-            except ToolCallGenerationError as exc:
+                response = _create_completion(client, model, dialogue, tool_definitions, emit, limits=limits, rates=rates)
+            except (ToolCallGenerationError, GroqBusy) as exc:
                 agent_error = str(exc)
                 final_text = agent_error
                 break
@@ -1028,13 +1028,19 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
 
     # A report is needed only after the last pass. Intermediate failures go straight to repair.
     local_summary = False
+    review_note = ""
     if regression_case and not agent_error and any(
             c["name"] == "Selected regression case" and c["status"] == "failed" for c in iteration_results[-1]["checks"]):
         agent_error = "Forge could not verify the selected repair. Review the original route and regression case."
         final_text = agent_error
     if not final_text.strip() and not agent_error:
         emit("Preparing evidence-based audit summary" if read_only else "Preparing implementation summary")
-        final_text = _create_summary(client, model, task, tools, iteration_results[-1], evidence=evidence, limits=limits)
+        try:
+            final_text = _create_summary(client, model, task, tools, iteration_results[-1], evidence=evidence,
+                                         limits=limits, rates=rates)
+        except GroqBusy as exc:
+            review_note = str(exc)
+            final_text = ""
         if not final_text:
             local_summary = True
             emit("Groq returned no usable report. Showing local results")
@@ -1049,9 +1055,8 @@ def run_agent(mode: str, task: str, workspace: str | Path, model: str = MODEL_DE
     fix_prompt = ""
     citations = []
     fix_supported = False
-    review_note = ""
     if read_only and not agent_error and not local_summary:
-        final_text, review_note = _review_citations(client, model, task, final_text, tools, limits=limits)
+        final_text, review_note = _review_citations(client, model, task, final_text, tools, limits=limits, rates=rates)
         final_text, fix_prompt = split_audit(final_text)
         citations = audit_evidence(final_text, tools.seen)
         fix_refs = audit_evidence(fix_prompt, tools.seen)

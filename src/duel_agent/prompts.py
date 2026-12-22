@@ -11,7 +11,9 @@ REPORT_GOALS = {
     "builder": """Summarize the actual changes in the recorded diff, their paths and any remaining risk.
 If the diff is empty, say that no changes were recorded. Do not claim a commit or deployment.""",
     "debugger": """Report only bugs supported by inspected path:line evidence, ordered by severity.
-Use a short heading per issue and cite exact locations like src/file.py:42 inline, never in separate columns.
+Use a short heading per issue. Copy each path verbatim from the supplied source and append a colon and
+line number inline. Cite the executable line that causes the bug in both the finding and the suggested repair.
+Documentation and callers can be additional references. Never invent a directory prefix.
 Respect preconditions. Distinguish missing fields from explicit null values and predictions from observed results.
 Include trigger, expected and actual behavior, cause, minimal fix and regression check.
 If evidence is insufficient, identify the missing evidence and label risks as unverified.

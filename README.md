@@ -69,7 +69,11 @@ Forge allows up to four passes of ten tool calls each. Sentinel has one pass of 
 
 Both agents use the same request budget. Set `GROQ_REQUEST_TOKEN_BUDGET` in the environment or `.env` to change the default of 8,000 tokens per request. The estimate uses serialized UTF-8 bytes divided by three, plus framing overhead. It includes instructions, tool schemas and the response. Run settings reserve some space for repository context. The app recalculates the estimate with actual excerpts before each request. This is an estimate. Groq can still enforce a different token count or a cumulative per-minute limit.
 
-Tool requests allow up to 2,000 response tokens and final reports allow up to 1,500. When Groq reports a lower output ceiling, such as 512, the app retries once at that ceiling and remembers it for that model across both agents in the current session. Truncated actions are discarded. The app can trim tool history and source excerpts while keeping the complete task. When Groq asks for a cooldown of eight seconds or less, the client can wait and retry once per request. Longer limits can still interrupt a run.
+Tool requests allow up to 2,000 response tokens and final reports allow up to 1,500. When Groq reports a lower output ceiling, such as 512, the app retries once at that ceiling and remembers it for that model across both agents in the current session. Truncated actions are discarded. The app can trim tool history and source excerpts while keeping the complete task.
+
+When Groq returns HTTP 429, both agents remember that model's cooldown for this session. They use the available fallback model first. If all models are busy, the app uses Groq's retry delay or an estimate of five seconds when none is supplied. It can pause once per request with a combined cooldown budget of 60 seconds per run. Only the rejected model request is retried. Completed file edits are never replayed by the retry logic.
+
+If the wait is longer or the retry fails, check the suggested retry time and review the patch before starting a new run. Keep the same browser session open to retain the draft and pending changes. Harness remains available without Groq. The workbench cannot raise provider quotas.
 
 Sentinel checks the assembled audit against Forge's settings. **Open audit in Forge** always preserves the full editable draft. If it is too large, the app stops before sending it. Choose a smaller Markdown section when available, use **Send fix only** for a source-linked repair, or edit the draft. Opening a draft never starts a run or publishes changes.
 
