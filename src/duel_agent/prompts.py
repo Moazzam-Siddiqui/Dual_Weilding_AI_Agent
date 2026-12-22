@@ -24,7 +24,8 @@ Use relative file paths. Inspect relevant code before edits or diagnosis. Use th
 Trace input to output. For changes to shared behavior or unclear callers, use trace_symbol with one identifier
 to find definitions, callers and tests in one action. Check the candidate matches before relying on them.
 If evidence conflicts, check the current source. Do not repeat an identical read or search.
-Make one valid tool call at a time. Never request credentials, edit generated files, or claim to have run a check.
+Make one valid tool call at a time. Use search_code(query, limit) for literal searches. Do not add path or max_results.
+Never request credentials, edit generated files, or claim to have run a check.
 The app reports verification separately. Be concise and explicit about missing information."""
 
 SYSTEMS = {
@@ -32,7 +33,8 @@ SYSTEMS = {
 Follow existing conventions. Preserve existing edits and unrelated behavior. Prefer replace_text for a small edit
 to an existing file. Only use write_file for new files or after a complete read in one excerpt. Never reconstruct unseen code.
 For repair requests, verify the reported trigger and cause first. Preserve public contracts and check callers.
-Use file contents already provided. If a tool rejects a change, inspect the relevant lines before retrying.
+Use file contents already provided. If the exact edit and its location are clear, apply it directly.
+After the requested edit is visible in the diff, finish without redundant reads. If a tool rejects a change, inspect the relevant lines before retrying.
 Check existing tests first. Add a regression test only if coverage is missing and scope allows it.
 Never weaken assertions to pass checks. Never expand an explicit file limit to add a test.
 For deployment configs, confirm the entry point and dependency manifest. Use the project's actual startup command.
@@ -120,6 +122,13 @@ def audit_request(task: str, report: str, fix_prompt: str = "") -> str:
     if fix_prompt:
         sections.append("Suggested repair:\n" + fix_prompt)
     return "\n\n".join(sections)
+
+
+def finding_drafts(task: str, report: str) -> list[tuple[str, str]]:
+    """Offer whole Markdown sections separately while retaining the user's investigation request."""
+    sections = re.split(r"(?m)(?=^#{1,3}[ \t]+)", report)
+    return [(section.splitlines()[0].lstrip("# ")[:100], audit_request(task, section.strip()))
+            for section in sections if section.startswith("#") and section.strip()]
 
 
 def split_audit(summary: str) -> tuple[str, str]:

@@ -63,7 +63,23 @@ Run a fast scan locally with `python scripts/check_repo.py . --quick`; use `pyth
 
 Paste a public repository link into the app, for example `https://github.com/owner/repository`. A link to a branch under `/tree/branch` selects that branch. The app clones the repo under the operating system's temporary directory and runs the harness or agents against that checkout. Private repositories and branch names containing slashes are not supported yet. After a passing harness run, click **Commit to GitHub** to commit only Forge's changed files and push to the connected branch. The push is non-forced; branch protection, missing write permission, or a remote update will stop it. A local commit is retained if GitHub rejects the push. Uncommitted unrelated changes prevent the button from committing and remain available in the patch download.
 
-Forge allows up to four passes of ten tool calls each. Sentinel has one pass of up to seven calls. The full task stays in every model request while the app trims repository context and tool history. Groq can still reject a long request because of its token limits. The editable draft remains available if you need to split it by finding. Tool calls are local to the selected workspace. Harness commands are discovered from project manifests and should be reviewed before running on untrusted repositories.
+Forge allows up to four passes of ten tool calls each. Sentinel has one pass of up to seven calls. Tool calls are local to the selected workspace. Review the harness commands before running them on untrusted repositories.
+
+## Groq limits and handoffs
+
+Both agents use the same request budget. Set `GROQ_REQUEST_TOKEN_BUDGET` in the environment or `.env` to change the default of 8,000 tokens per request. The estimate uses serialized UTF-8 bytes divided by three, plus framing overhead. It includes instructions, tool schemas and the response. Run settings reserve some space for repository context. The app recalculates the estimate with actual excerpts before each request. This is an estimate. Groq can still enforce a different token count or a cumulative per-minute limit.
+
+Tool requests allow up to 2,000 response tokens and final reports allow up to 1,500. When Groq reports a lower output ceiling, such as 512, the app retries once at that ceiling and remembers it for that model across both agents in the current session. Truncated actions are discarded. The app can trim tool history and source excerpts while keeping the complete task. When Groq asks for a cooldown of eight seconds or less, the client can wait and retry once per request. Longer limits can still interrupt a run.
+
+Sentinel checks the assembled audit against Forge's settings. **Open audit in Forge** always preserves the full editable draft. If it is too large, the app stops before sending it. Choose a smaller Markdown section when available, use **Send fix only** for a source-linked repair, or edit the draft. Opening a draft never starts a run or publishes changes.
+
+## Answer checks and evaluations
+
+Expand **Answer checks** after a run. Sentinel compares locations against inspected lines. A repair shortcut requires the cited repair locations to overlap the findings. Forge compares reported work with recorded changes, explicit write limits and test results. Skipped tests and missing evidence prompt review. The app rejects malformed tool arguments and blocks recognized unsupported claims such as a completed edit with no diff, a push, or passing tests that never ran. The patch stays available for review. These checks use source references, observed actions and text patterns. They can miss incorrect reasoning or flag valid wording.
+
+Run `python scripts/evaluate_agents.py` for a deterministic evaluation with simulated Groq responses. CI runs this alongside the full harness without credentials. Run `python scripts/evaluate_agents.py --live` to exercise Groq with your configured key. Add `--model MODEL_ID` to choose a model. Both commands print JSON and exit nonzero on failure.
+
+The disposable project contains a discount bug at exactly ten items. Sentinel starts with a blank prompt. Forge receives the resulting audit and a file limit. The evaluation checks the cited line, boundary diagnosis, absence of audit edits, linked repair, changed path and corrected Python syntax tree against a small set of accepted solutions. It never imports the generated file or pushes changes. An equivalent rewrite outside that set can fail the evaluation. The offline run also checks misleading answers and a wrong repair.
 
 ### How the agents choose what to inspect
 
@@ -73,7 +89,7 @@ Both agents rank files locally before contacting Groq. Paste a location such as 
 
 Leave the investigation box empty and click **Run Sentinel**. The audit checks syntax, identifies available test suites and looks for reproducible failures. It can use failures from the previous full suite on the same checkout as leads. It does not import project modules, launch a web server or execute project tests. Use **Harness → Full suite** for test execution on trusted projects.
 
-For Flask-style applications, Sentinel looks for unchecked string operations on JSON fields and browser requests that parse JSON after a redirect to HTML. It checks up to 200 eligible files or about three million characters. When it finds these patterns, it sends the related source lines together for a focused review. Otherwise it uses the general repository investigation loop. These are static checks with limited coverage. A clean result cannot rule out runtime bugs.
+For Flask-style applications, Sentinel looks for unchecked string operations on JSON fields and browser requests that parse JSON after a redirect to HTML. It checks up to 200 eligible files or about three million characters. When it finds these patterns, it sends the related source lines together for a focused review. If the complete eligible project fits in the initial excerpts, Sentinel can also go straight to reporting. Otherwise it uses the general repository investigation loop. These are static checks with limited coverage. A clean result cannot rule out runtime bugs.
 
 **Suggested regression tests** lists candidate triggers and expected outcomes. **Review this case in Forge** opens a scoped draft. Run Forge to apply the repair and recheck the pattern. Disappearance of the pattern is a static signal. Confirm the behavior with the proposed regression test. Template metadata suggestions appear as warnings. Literal Flask routes and dynamic template expressions are excluded from missing-file checks, while missing static assets still fail verification.
 

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from duel_agent.github import GitHubRepoError
 from duel_agent.harness import run_harness
-from duel_agent.prompts import AUDIT_TASK
+from duel_agent.prompts import AUDIT_TASK, audit_request
 
 
 class RunButtonTests(unittest.TestCase):
@@ -65,6 +65,37 @@ class RunButtonTests(unittest.TestCase):
         self.assertTrue(any("GROQ_API_KEYY" in w.value for w in self.app.warning))
         self.agent.assert_not_called()
         self.connect.assert_not_called()
+
+    def test_oversized_audit_is_editable_and_focused_handoff_can_run(self):
+        self.app.radio(key="workflow").set_value("Sentinel").run()
+        self.app.text_input(key="github_url").set_value(self.url)
+        section = "## First issue\nexample.py:1 investigate this case"
+        summary = section + "\n## Second issue\n" + "example.py:1 investigate this case\n" * 900 + "FINAL FINDING"
+        fix = "Check example.py:1 and verify the result."
+        original = self.agent.side_effect
+
+        def audit(*args, **kwargs):
+            kwargs["model_limits"]["openai/gpt-oss-120b"] = 512
+            return dict(original(*args, **kwargs), summary=summary, fix_prompt=fix, fix_supported=True,
+                        evaluation={"status": "supported", "checks": []})
+
+        self.agent.side_effect = audit
+        self.click_run("debugger", "Run Sentinel")
+        self.assertTrue(any("request budget" in item.value for item in self.app.warning))
+        self.app.button(key="handoff").click().run()
+        self.assertEqual(self.app.text_area(key="builder_task").value, audit_request(AUDIT_TASK, summary, fix))
+        self.click_run("builder", "Run Forge")
+        self.assertEqual(self.agent.call_count, 1)
+        self.app.radio(key="workflow").set_value("Sentinel").run()
+        self.app.button(key="handoff_section").click().run()
+        self.assertEqual(self.app.text_area(key="builder_task").value, audit_request(AUDIT_TASK, section))
+        self.app.radio(key="workflow").set_value("Sentinel").run()
+        self.app.button(key="handoff_fix").click().run()
+        self.assertEqual(self.app.text_area(key="builder_task").value, fix)
+        self.assertTrue(any("512 tokens" in item.value for item in self.app.caption))
+        self.agent.side_effect = original
+        self.click_run("builder", "Run Forge")
+        self.assertEqual(self.agent.call_args.args[:2], ("builder", fix))
 
     def test_harness_runs_both_levels_without_groq(self):
         self.key.return_value = None

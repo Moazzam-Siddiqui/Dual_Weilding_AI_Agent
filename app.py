@@ -15,13 +15,16 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 load_dotenv(ROOT / ".env")
 
-from duel_agent.agent import MODEL_DEFAULT, get_api_key, run_agent
+from duel_agent.agent import MODEL_DEFAULT, get_api_key, run_agent, task_budget
+from duel_agent.evaluation import evaluate_answer
 from duel_agent.github import (
     GitHubRepoError, checkout_paths, checkout_signature, commit_forge_changes,
     connect_github_repo, get_github_token, get_local_checkout_changes,
 )
 from duel_agent.harness import run_harness
-from duel_agent.prompts import AUDIT_TASK, PRESETS, audit_request, case_request, failure_context, repair_request, write_scope
+from duel_agent.prompts import (
+    AUDIT_TASK, PRESETS, audit_request, case_request, failure_context, finding_drafts, repair_request, write_scope,
+)
 
 st.set_page_config(page_title="Dual Weilding · Code workbench", page_icon="⚡", layout="wide")
 state = st.session_state
@@ -67,6 +70,11 @@ def request_run(mode: str) -> None:
     state.requested_run = mode
 
 
+def preview_budget(mode: str, task: str):
+    model = state.get(mode + "_model", MODEL_DEFAULT).strip()
+    return task_budget(mode, task.strip(), model, state.get("groq_limits"))
+
+
 def agent_blocker(mode: str) -> str:
     if not groq_ready:
         return "Set GROQ_API_KEYY in .env or the service environment to run agents. Harness works without it."
@@ -74,7 +82,7 @@ def agent_blocker(mode: str) -> str:
         return "Enter a Groq model under Run settings."
     if mode == "builder" and not state.get("builder_task", "").strip():
         return "Describe a change above or select a preset to run Forge."
-    return ""
+    return preview_budget(mode, state.get(mode + "_task", "")).warning
 
 
 def connect(requested_run: str | None) -> dict | None:
@@ -172,6 +180,9 @@ def recheck(result: dict) -> None:
     ensure_current(result)
     result["recheck"] = report
     result["passed"] = report["passed"] and not result["error"]
+    if not result["error"]:
+        result["evaluation"] = evaluate_answer("builder", result, write_scope(result["task"]))
+        result["passed"] &= result["evaluation"]["status"] != "blocked"
     result["events"].append("Manual verification · " + checks_summary(report))
     state.latest_report = report
     st.rerun()
@@ -260,7 +271,8 @@ def run_workflow(mode: str, task: str, model: str, passes: int) -> None:
         cases = state.get("debugger_result", {}).get("regression_cases", [])
         selected = next((case for case in cases if builder and task == case_request(case)), None)
         result = run_agent(mode, task, root, model=model, max_iterations=passes, on_event=log,
-                           previous_report=state.get("latest_report"), regression_case=selected)
+                           previous_report=state.get("latest_report"), regression_case=selected,
+                           model_limits=state.setdefault("groq_limits", {}))
         result.update(events=events, task=task)
         state[mode + "_result"] = result
         state.latest_report = result["iterations"][-1]
@@ -366,8 +378,14 @@ def show_report(mode: str, result: dict) -> None:
             st.info("No pending Forge changes. Review the summary for missing context.")
         else:
             st.caption(checks_summary(latest))
+        if evaluation := result.get("evaluation"):
+            verdict = {"supported": "Evidence matched", "review": "Review needed", "blocked": "Blocked"}[evaluation["status"]]
+            with st.expander("Answer checks · " + verdict, expanded=evaluation["status"] != "supported"):
+                for check in evaluation["checks"]:
+                    st.write(f"**{check['name']}** · {check['detail']}")
+                st.caption("These checks compare claims with recorded evidence. Confirm behavior with a regression test.")
         if result.get("local_summary"):
-            st.warning("Groq could not produce a final report. These local results show what ran. Review them before continuing.")
+            st.warning("No usable model report. These local results show what ran. Review them before continuing.")
             st.text(result["summary"])
         elif result["summary"] != result["error"]:
             st.markdown(result["summary"])
@@ -405,6 +423,18 @@ def show_report(mode: str, result: dict) -> None:
                     st.code(draft, language="text", wrap_lines=True)
                 else:
                     st.markdown("#### Follow up in Forge")
+                destination = preview_budget("builder", audit)
+                if destination.warning:
+                    st.warning("Forge · " + destination.warning)
+                    if supported and not preview_budget("builder", draft).warning:
+                        st.caption("The suggested fix fits on its own. Use Send fix only for a focused draft.")
+                    sections = [item for item in finding_drafts(result["task"], result["summary"])
+                                if not preview_budget("builder", item[1]).warning]
+                    if sections:
+                        selected = st.selectbox("Choose one section that fits", range(len(sections)),
+                                                format_func=lambda i: f"{i + 1}. {sections[i][0]}")
+                        st.button("Open selected section in Forge", on_click=open_draft,
+                                  args=("Forge", sections[selected][1]), key="handoff_section")
                 actions = st.columns(2 if supported else 1)
                 actions[0].button("Open audit in Forge", type="primary", on_click=open_draft,
                                   args=("Forge", audit), key="handoff", use_container_width=True)
@@ -462,10 +492,13 @@ def agent_panel(mode: str) -> None:
                 model = st.text_input("Groq model", key=mode + "_model")
                 state.setdefault("passes", 3)
                 passes = st.slider("Maximum passes including the initial edit", 1, 4, key="passes") if builder else 1
+                budget = preview_budget(mode, task)
+                st.caption(f"Estimated input with context reserve · {budget.input_estimate:,} of {budget.total:,} tokens. "
+                           f"Planned response · up to {budget.output:,} tokens. Actual usage depends on the model and source excerpts.")
             st.button("Run " + label, type="primary", key=mode + "_run", use_container_width=True,
                       on_click=request_run, args=(mode,))
             if blocker := agent_blocker(mode):
-                if requested_run == mode or not groq_ready:
+                if requested_run == mode or not groq_ready or budget.warning:
                     st.warning(blocker)
                 else:
                     st.caption(blocker)

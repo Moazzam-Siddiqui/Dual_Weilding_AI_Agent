@@ -8,13 +8,25 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
+from groq import BadRequestError
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from duel_agent import agent
+from duel_agent.prompts import audit_request
 
 
 def response(text=None, name=None, **args):
     calls = [SimpleNamespace(id="call", function=SimpleNamespace(name=name, arguments=json.dumps(args)))] if name else []
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=calls))])
+
+
+def output_limit_error(cap=512):
+    message = (f"\x60max_completion_tokens\x60 must be less than or equal to \x60{cap}\x60, the maximum value for "
+               "\x60max_completion_tokens\x60 is less than the \x60context_window\x60 for this model")
+    body = {"error": {"message": message, "type": "invalid_request_error", "param": "max_completion_tokens"}}
+    request = httpx.Request("POST", "https://example.invalid")
+    return BadRequestError(message, response=httpx.Response(400, request=request, json=body), body=body)
 
 
 class AgentEvidenceTests(unittest.TestCase):
@@ -28,6 +40,196 @@ class AgentEvidenceTests(unittest.TestCase):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
+
+    def test_output_limit_preserves_full_task_and_applies_to_later_calls_and_summary(self):
+        self.write("app.py", "count = 1\n")
+        client = Mock()
+        create = client.chat.completions.create
+        create.side_effect = [
+            output_limit_error(),
+            response(name="read_file", path="app.py"),
+            response(name="replace_text", path="app.py", old="count = 1", new="count = 2", reason="requested"),
+            response("Updated app.py."),
+        ]
+        task = "Update count to 2.\n" + "Full audit line.\n" * 250 + "Keep this last instruction."
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client), \
+                patch.object(agent, "MAX_TOOL_CALLS_PER_PASS", 2):
+            result = agent.run_agent("builder", task, self.root, model="small-model")
+        self.assertTrue(result["passed"], result["error"])
+        self.assertEqual((self.root / "app.py").read_text(), "count = 2\n")
+        calls = [c.kwargs for c in create.call_args_list]
+        self.assertEqual([c["max_completion_tokens"] for c in calls], [2000, 512, 512, 512])
+        self.assertEqual(calls[0]["messages"], calls[1]["messages"])
+        self.assertEqual(calls[0]["tools"], calls[1]["tools"])
+        self.assertNotIn("tools", calls[-1])
+        for call in calls:
+            self.assertEqual(call["model"], "small-model")
+            self.assertIn(task, "\n".join(m["content"] for m in call["messages"]))
+
+    def test_text_only_request_learns_model_specific_cap(self):
+        client = Mock()
+        limits = {}
+        create = client.chat.completions.create
+        create.side_effect = [output_limit_error(384), response("Audit"), response("Review"), response("Other")]
+        for model in ("small", "small", "large"):
+            self.assertTrue(agent._report_text(client, model, "debugger", "evidence", limits=limits))
+        self.assertEqual([c.kwargs["max_completion_tokens"] for c in create.call_args_list], [1500, 384, 384, 1500])
+        self.assertEqual(limits, {"small": 384})
+
+    def test_handoff_uses_same_model_limit_and_preserves_original_task(self):
+        self.write("app.py", "count = 1\nvalue = 2\n")
+        client = Mock()
+        limits = {}
+        create = client.chat.completions.create
+        create.side_effect = [output_limit_error(), response(
+            "High · app.py:1-2 starts at one.\nFORGE_FIX:\napp.py:1 Start at zero and check the result."),
+            response("Reviewed the evidence.")]
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client):
+            task = "Review app.py " + "原始请求 " * 300
+            audit = agent.run_agent("debugger", task, self.root, model_limits=limits)
+            self.assertTrue(audit["fix_supported"])
+            draft = audit_request(task, audit["summary"], audit["fix_prompt"])
+            budget = agent.task_budget("builder", draft, agent.MODEL_DEFAULT, limits)
+            self.assertEqual(budget.output, 512)
+            agent.run_agent("builder", draft, self.root, model_limits=limits)
+        self.assertEqual(create.call_count, 3)
+        self.assertEqual(create.call_args.kwargs["max_completion_tokens"], 512)
+        self.assertIn(draft, create.call_args.kwargs["messages"][0]["content"])
+
+    def test_blank_audit_of_fully_read_project_needs_only_a_report(self):
+        self.write("app.py", "print(1 / 0)\n")
+        client = Mock()
+        create = client.chat.completions.create
+        create.side_effect = [output_limit_error(), response("Division by zero in app.py:1.")]
+        limits = {}
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client):
+            audit = agent.run_agent("debugger", "", self.root, model_limits=limits)
+        self.assertEqual(audit["tool_calls"], 0)
+        self.assertNotIn("tools", create.call_args.kwargs)
+        self.assertIn("print(1 / 0)", create.call_args.kwargs["messages"][-1]["content"])
+        self.assertEqual(limits, {agent.MODEL_DEFAULT: 512})
+        self.assertTrue(audit["citations"][0]["matched"])
+
+    def test_preflight_rejects_oversized_drafts_before_any_actions(self):
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq") as client, \
+                patch.dict("os.environ", GROQ_REQUEST_TOKEN_BUDGET="8000"):
+            for mode in ("builder", "debugger"):
+                task = "Issue 🔎" * 3500
+                self.assertTrue(agent.task_budget(mode, task, "small").warning)
+                with self.assertRaisesRegex(ValueError, "full draft is preserved"):
+                    agent.run_agent(mode, task, self.root, model="small")
+            client.assert_not_called()
+
+    def test_actual_request_counts_schema_and_trims_only_history(self):
+        client = Mock()
+        client.chat.completions.create.return_value = response("Reviewed.")
+        task = "Review the entire audit " * 130 + "END"
+        prompt, tools = agent._instructions("builder", task)
+        with patch.dict("os.environ", GROQ_REQUEST_TOKEN_BUDGET="8000"):
+            initial = agent.task_budget("builder", task, "test")
+        total = initial.input_estimate + 300
+        history = [{"role": "user", "content": prompt},
+                   {"role": "user", "content": agent.OBSERVATIONS + "文" * 3000}]
+        with patch.dict("os.environ", GROQ_REQUEST_TOKEN_BUDGET=str(total)):
+            agent._create_completion(client, "test", history, tools, lambda _: None)
+            sent = client.chat.completions.create.call_args.kwargs
+            self.assertIn(task, sent["messages"][0]["content"])
+            self.assertNotIn("文" * 3000, sent["messages"][0]["content"])
+            budget = agent.request_budget(sent, {})
+            self.assertLessEqual(budget.input_estimate + sent["max_completion_tokens"], total)
+            self.assertGreater(budget.input_estimate, agent.request_budget({**sent, "tools": []}, {}).input_estimate)
+
+    def test_unrelated_inspected_repair_location_needs_review(self):
+        self.write("app.py", "count = 1\nvalue = 2\n")
+        client = Mock()
+        client.chat.completions.create.return_value = response(
+            "High · app.py:1 starts at one.\nFORGE_FIX:\napp.py:2 change value")
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client):
+            result = agent.run_agent("debugger", "Review app.py", self.root)
+        self.assertFalse(result["fix_supported"])
+        self.assertEqual(result["evaluation"]["status"], "review")
+        self.assertTrue(result["fix_prompt"])
+
+    def test_invalid_actions_never_reach_dispatch(self):
+        for mode, message in [
+            ("debugger", response(name="write_file", path="app.py", content="bad", reason="denied")),
+            ("builder", response(name="write_file", path="app.py", content="bad", reason="x", shell=True)),
+            ("builder", response(name="read_file", path="app.py", start_line=True)),
+            ("builder", response(name="replace_text", path="app.py", old="a", new="b")),
+        ]:
+            client = Mock()
+            client.chat.completions.create.side_effect = [message, response("No edits made.")]
+            with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client), \
+                    patch.object(agent.RepositoryTools, "dispatch") as dispatch:
+                agent.run_agent(mode, "Review app.py", self.root)
+                dispatch.assert_not_called()
+
+    def test_unsupported_test_claim_preserves_actual_edits_for_review(self):
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            response(name="write_file", path="app.py", content="answer = 42", reason="answer"),
+            response("Updated app.py. All tests passed."),
+        ]
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client):
+            result = agent.run_agent("builder", "Create app.py", self.root)
+        self.assertTrue(result["iterations"][-1]["passed"])
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["evaluation"]["status"], "blocked")
+        self.assertTrue(result["local_summary"])
+        self.assertNotIn("tests passed", result["summary"])
+        self.assertIn("+answer = 42", result["changes"][0]["diff"])
+
+    def test_answer_grading_uses_verified_paths_scope_and_test_results(self):
+        report = {"passed": True, "checks": [{"name": "Python tests", "status": "passed"}]}
+        result = dict(changes=[{"path": "app.py"}], iterations=[report], summary="Updated app.py. All tests passed.")
+        self.assertEqual(agent.evaluate_answer("builder", result, ("app.py",))["status"], "supported")
+        self.assertEqual(agent.evaluate_answer("builder", result, ("other.py",))["status"], "blocked")
+        result["summary"] = "Updated unrelated.py."
+        self.assertEqual(agent.evaluate_answer("builder", result)["status"], "review")
+        result.update(summary="Changed files: none.", changes=[])
+        self.assertEqual(agent.evaluate_answer("builder", result)["status"], "review")
+        result["summary"] = "Pushed to GitHub."
+        self.assertEqual(agent.evaluate_answer("builder", result)["status"], "blocked")
+
+    def test_limit_retry_is_bounded_and_ignores_unrelated_errors(self):
+        client = Mock()
+        params = {"model": "small", "max_completion_tokens": 2000}
+        create = client.chat.completions.create
+        create.side_effect = [output_limit_error(), output_limit_error(), RuntimeError("context_window limit 512")]
+        with self.assertRaises(BadRequestError):
+            agent._request_chat(client, params, {})
+        with self.assertRaisesRegex(RuntimeError, "context_window"):
+            agent._request_chat(client, params, {})
+        self.assertEqual(create.call_count, 3)
+        self.assertEqual(agent._completion_cap(RuntimeError(str(output_limit_error()))), 512)
+
+    def test_short_cooldown_is_bounded_and_keeps_learned_limit(self):
+        client = Mock()
+        limited = RuntimeError("Too many tokens")
+        limited.status_code = 429
+        limited.response = SimpleNamespace(headers={"retry-after": "2"})
+        create = client.chat.completions.create
+        create.side_effect = [output_limit_error(), limited, limited, limited]
+        params = {"model": "small", "max_completion_tokens": 2000}
+        with patch.object(agent.time, "sleep") as sleep:
+            with self.assertRaises(RuntimeError):
+                agent._request_chat(client, params, {})
+            self.assertEqual([c.kwargs["max_completion_tokens"] for c in create.call_args_list], [2000, 512, 512])
+            limited.response.headers["retry-after"] = "120"
+            with self.assertRaises(RuntimeError):
+                agent._request_chat(client, params, {})
+            sleep.assert_called_once_with(2.1)
+
+    def test_truncated_action_after_output_limit_never_writes(self):
+        client = Mock()
+        incomplete = response(name="write_file", path="bad.py", content="bad", reason="cut off")
+        incomplete.choices[0].finish_reason = "length"
+        client.chat.completions.create.side_effect = [output_limit_error(), incomplete, response("Reviewed.")]
+        with patch.object(agent, "get_api_key", return_value="local"), patch.object(agent, "Groq", return_value=client):
+            result = agent.run_agent("builder", "Review app.py", self.root)
+        self.assertEqual(result["tool_calls"], 0)
+        self.assertFalse((self.root / "bad.py").exists())
+        self.assertFalse(result["error"])
 
     def test_trace_finds_aliases_and_tests_and_ignores_secrets_and_comments(self):
         self.write("prices.py", "def price(amount):\n    return amount\n")
